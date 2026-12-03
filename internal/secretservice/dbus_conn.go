@@ -89,18 +89,35 @@ func mapCtxErr(err error) error {
 	return err
 }
 
+// interruptOnCancel registers a context.AfterFunc that invokes abort when
+// ctx is canceled or exceeds its deadline (guaranteeing ctx.Err() != nil
+// before abort runs). The returned cleanup unregisters the callback and,
+// if it already started, waits for it to finish so the caller can safely
+// clear deadlines without racing.
+func interruptOnCancel(ctx context.Context, abort func()) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		abort()
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
+
 func (b *Conn) auth(ctx context.Context, uid int) error {
 	if err := ctx.Err(); err != nil {
 		return mapCtxErr(err)
 	}
-	if d, ok := ctx.Deadline(); ok {
-		_ = b.c.SetDeadline(d)
-		defer b.c.SetDeadline(time.Time{})
-	}
-	stop := context.AfterFunc(ctx, func() {
+	cleanup := interruptOnCancel(ctx, func() {
 		_ = b.c.SetDeadline(time.Now())
 	})
-	defer stop()
+	defer func() {
+		cleanup()
+		_ = b.c.SetDeadline(time.Time{})
+	}()
 
 	if err := writeAuthNul(b.c); err != nil {
 		if ctx.Err() != nil {
@@ -184,11 +201,12 @@ func (b *Conn) send(ctx context.Context, m *Message, register func(serial uint32
 	if register != nil {
 		register(serial)
 	}
-	if d, ok := ctx.Deadline(); ok {
-		_ = b.c.SetWriteDeadline(d)
-		defer b.c.SetWriteDeadline(time.Time{})
-	}
+	cleanup := interruptOnCancel(ctx, func() {
+		_ = b.c.SetWriteDeadline(time.Now())
+	})
 	_, err = b.c.Write(data)
+	cleanup()
+	_ = b.c.SetWriteDeadline(time.Time{})
 	if err != nil {
 		b.close(err)
 		if ctx.Err() != nil {
@@ -204,6 +222,9 @@ func (b *Conn) Call(ctx context.Context, dest, objPath, iface, member, sig strin
 		return nil, mapCtxErr(err)
 	}
 	if err := b.closedErr(); err != nil {
+		if ctx.Err() != nil {
+			return nil, mapCtxErr(ctx.Err())
+		}
 		return nil, err
 	}
 	reply := make(chan *Message, 1)
@@ -362,12 +383,10 @@ func SessionBusPaths(getenv func(string) string, exists func(string) bool, allow
 			}
 		}
 	}
-	// Fall back to $XDG_RUNTIME_DIR/bus if DBUS_SESSION_BUS_ADDRESS was
-	// unset or yielded no usable Unix socket (e.g. "autolaunch:" or
-	// "unix:runtime=yes").
-	if len(out) == 0 {
-		add(runtimeBus())
-	}
+	// Always append $XDG_RUNTIME_DIR/bus as a deduplicated final fallback so
+	// sessions with a stale DBUS_SESSION_BUS_ADDRESS (e.g. re-attached tmux)
+	// or an unreachable abstract socket can still reach a live runtime bus.
+	add(runtimeBus())
 	return out
 }
 

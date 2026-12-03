@@ -21,6 +21,16 @@ func TestSystemRefusesTestsByDefault(t *testing.T) {
 	}
 }
 
+func TestSystemPanicsOnNilContext(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("System(nil) did not panic")
+		}
+	}()
+	var nilCtx context.Context
+	_, _ = System(nilCtx)
+}
+
 func TestValidateKey(t *testing.T) {
 	if err := validateKey("com.example.app", "alice"); err != nil {
 		t.Fatalf("valid key rejected: %v", err)

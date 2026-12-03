@@ -80,6 +80,11 @@ func (s *secretServiceStore) Set(ctx context.Context, service, account, value st
 	err := s.withClient(ctx, func(c *secretservice.Client) error {
 		return c.Set(ctx, service, account, value)
 	})
+	if errors.Is(err, secretservice.ErrNotFound) {
+		// Store.Set must never return keychain.ErrNotFound ("secret not found")
+		// when a collection or session disappears mid-write.
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
 	return mapSecretServiceError(err)
 }
 
@@ -122,7 +127,11 @@ func (s *secretServiceStore) withClient(ctx context.Context, fn func(*secretserv
 		return fmt.Errorf("%w: %v", secretservice.ErrUnavailable, err)
 	}
 	defer bus.Close()
-	return fn(secretservice.NewClient(bus))
+	err = fn(secretservice.NewClient(bus))
+	if err != nil && ctx.Err() != nil {
+		return mapContextErr(ctx.Err())
+	}
+	return err
 }
 
 func mapSecretServiceError(err error) error {

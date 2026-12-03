@@ -221,6 +221,13 @@ func (s *fakeSecretServer) serve(conn net.Conn) {
 			cols := append([]string(nil), s.collections...)
 			s.mu.Unlock()
 			reply(req, "v", Variant{Sig: "ao", Val: cols})
+		case ServiceIface + ".CreateCollection":
+			s.mu.Lock()
+			created := LoginCollectionPath
+			s.collections = append(s.collections, created)
+			s.defaultAlias = created
+			s.mu.Unlock()
+			reply(req, "oo", created, NoPromptPath)
 		case ServiceIface + ".OpenSession":
 			s.mu.Lock()
 			s.activeSessions++
@@ -656,6 +663,55 @@ func TestClientBusErrorMappings(t *testing.T) {
 			t.Fatalf("Get = %v, want ErrNotFound", err)
 		}
 	})
+
+	t.Run("bus-level NoReply and TimedOut map to ErrTimeout", func(t *testing.T) {
+		for _, errName := range []string{"org.freedesktop.DBus.Error.NoReply", "org.freedesktop.DBus.Error.TimedOut"} {
+			ctx := testCtx(t, 2*time.Second)
+			srv := newFakeSecretServer()
+			srv.errorMethod["SearchItems"] = BusError{Name: errName, Message: "timed out"}
+			c, done := srv.start(t, ctx)
+			if _, err := c.Get(ctx, "svc", "acct"); !errors.Is(err, ErrTimeout) {
+				t.Fatalf("%s -> %v, want ErrTimeout", errName, err)
+			}
+			done()
+		}
+	})
+
+	t.Run("handlePrompt fails closed on GetNameOwner error", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
+		srv := newFakeSecretServer()
+		srv.requireUnlock = true
+		srv.errorMethod["GetNameOwner"] = BusError{Name: "org.freedesktop.DBus.Error.NameHasNoOwner", Message: "gone"}
+		c, done := srv.start(t, ctx)
+		defer done()
+		if err := c.Set(ctx, "svc", "acct", "v"); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("Set with failing GetNameOwner = %v, want ErrUnavailable", err)
+		}
+	})
+}
+
+func TestClientEmptyKeyringZeroCollections(t *testing.T) {
+	ctx := testCtx(t, 2*time.Second)
+	srv := newFakeSecretServer()
+	srv.defaultAlias = NoPromptPath
+	srv.collections = nil
+	c, done := srv.start(t, ctx)
+	defer done()
+
+	// Get and Delete on an empty keyring (0 collections) must return ErrNotFound, not ErrLocked.
+	if _, err := c.Get(ctx, "svc", "acct"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get on empty keyring = %v, want ErrNotFound", err)
+	}
+	if err := c.Delete(ctx, "svc", "acct"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Delete on empty keyring = %v, want ErrNotFound", err)
+	}
+	// Set must create the default collection and store the secret.
+	if err := c.Set(ctx, "svc", "acct", "first-secret"); err != nil {
+		t.Fatalf("Set on empty keyring: %v", err)
+	}
+	if got, err := c.Get(ctx, "svc", "acct"); err != nil || got != "first-secret" {
+		t.Fatalf("Get after CreateCollection = (%q, %v), want first-secret", got, err)
+	}
 }
 
 func TestClientContextTimeoutCancelAndBackground(t *testing.T) {

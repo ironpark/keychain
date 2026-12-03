@@ -118,8 +118,13 @@ func (c *Client) Get(ctx context.Context, service, account string) (string, erro
 }
 
 // Set creates or replaces the secret stored under (service, account).
+// If no collection exists yet in the Secret Service, Set creates the default
+// "Login" collection with alias "default".
 func (c *Client) Set(ctx context.Context, service, account, value string) error {
 	col, err := c.defaultCollection(ctx)
+	if errors.Is(err, ErrNotFound) {
+		col, err = c.createDefaultCollection(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -240,7 +245,8 @@ func (c *Client) deleteItem(ctx context.Context, itemPath string) error {
 //  1. Service.ReadAlias("default") if it resolves to a real collection path.
 //  2. /org/freedesktop/secrets/collection/login if listed in Collections.
 //  3. First collection listed in Collections (e.g. locked KeePassXC DB).
-//  4. /org/freedesktop/secrets/aliases/default fallback.
+//  4. ErrNotFound when Collections is explicitly empty (no collections created yet).
+//  5. /org/freedesktop/secrets/aliases/default fallback if Properties.Get fails.
 func (c *Client) defaultCollection(ctx context.Context) (string, error) {
 	if reply, err := c.conn.Call(ctx, ServiceName, ServicePath, ServiceIface, "ReadAlias", "s", "default"); err == nil && len(reply.Body) > 0 {
 		if p, ok := reply.Body[0].(string); ok && p != "" && p != NoPromptPath {
@@ -266,9 +272,38 @@ func (c *Client) defaultCollection(ctx context.Context) (string, error) {
 			if len(cols) > 0 {
 				return cols[0], nil
 			}
+			return "", ErrNotFound
 		}
 	}
 	return DefaultCollectionPath, nil
+}
+
+func (c *Client) createDefaultCollection(ctx context.Context) (string, error) {
+	props := []any{
+		DictEntry{Key: CollectionIface + ".Label", Val: Variant{Sig: "s", Val: "Login"}},
+	}
+	reply, err := c.conn.Call(ctx, ServiceName, ServicePath, ServiceIface, "CreateCollection", "a{sv}s", props, "default")
+	if err != nil {
+		return "", mapBusErr(err)
+	}
+	if len(reply.Body) < 2 {
+		return "", errors.New("secret service: CreateCollection returned incomplete reply")
+	}
+	col, _ := reply.Body[0].(string)
+	prompt, _ := reply.Body[1].(string)
+	if prompt != "" && prompt != NoPromptPath {
+		res, err := c.handlePrompt(ctx, prompt)
+		if err != nil {
+			return "", err
+		}
+		if p, ok := res.Val.(string); ok && p != "" {
+			col = p
+		}
+	}
+	if col == "" || col == NoPromptPath {
+		return "", fmt.Errorf("%w: could not create default collection", ErrUnavailable)
+	}
+	return col, nil
 }
 
 func (c *Client) openSession(ctx context.Context) (string, error) {
@@ -339,23 +374,24 @@ func (c *Client) handlePrompt(ctx context.Context, promptPath string) (Variant, 
 		return Variant{}, fmt.Errorf("secret service: invalid prompt path %q", promptPath)
 	}
 
-	// Resolve org.freedesktop.secrets's unique bus name so we can verify
-	// that Prompt.Completed comes from the actual Secret Service owner.
+	// Resolve org.freedesktop.secrets's unique bus name (fail-closed) so
+	// Prompt.Completed is strictly verified to come from the service owner.
+	ownerReply, err := c.conn.Call(ctx, dbusService, dbusPath, dbusInterface, "GetNameOwner", "s", ServiceName)
+	if err != nil {
+		return Variant{}, mapBusErr(err)
+	}
 	var owner string
-	if reply, err := c.conn.Call(ctx, dbusService, dbusPath, dbusInterface, "GetNameOwner", "s", ServiceName); err == nil && len(reply.Body) > 0 {
-		owner, _ = reply.Body[0].(string)
+	if len(ownerReply.Body) > 0 {
+		owner, _ = ownerReply.Body[0].(string)
+	}
+	if owner == "" {
+		return Variant{}, fmt.Errorf("%w: %s has no bus owner", ErrUnavailable, ServiceName)
 	}
 
 	rule := fmt.Sprintf("type='signal',sender='%s',interface='%s',member='Completed',path='%s'", ServiceName, PromptIface, promptPath)
 	// Subscribe locally BEFORE AddMatch and Prompt so Completed can never be missed.
 	ch, cancel := c.conn.Watch(func(m *Message) bool {
-		if m.Interface != PromptIface || m.Member != "Completed" || m.Path != promptPath {
-			return false
-		}
-		if owner != "" && m.Sender != owner {
-			return false
-		}
-		return true
+		return m.Interface == PromptIface && m.Member == "Completed" && m.Path == promptPath && m.Sender == owner
 	})
 	defer cancel()
 
@@ -406,6 +442,9 @@ func mapBusErr(err error) error {
 		return fmt.Errorf("%w: %v", ErrLocked, be)
 	case be.Name == "org.freedesktop.Secret.Error.NoSuchObject":
 		return fmt.Errorf("%w: %v", ErrNotFound, be)
+	case be.Name == "org.freedesktop.DBus.Error.NoReply",
+		be.Name == "org.freedesktop.DBus.Error.TimedOut":
+		return fmt.Errorf("%w: %v", ErrTimeout, be)
 	case be.Name == "org.freedesktop.DBus.Error.ServiceUnknown",
 		be.Name == "org.freedesktop.DBus.Error.NameHasNoOwner",
 		strings.HasPrefix(be.Name, "org.freedesktop.DBus.Error.Spawn."):

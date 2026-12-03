@@ -110,6 +110,9 @@ func WithAllowInTests() Option {
 // In `go test` binaries, System returns an error wrapping [ErrUnavailable]
 // unless [WithAllowInTests] is provided.
 func System(ctx context.Context, opts ...Option) (Store, error) {
+	if ctx == nil {
+		panic("keychain: System called with nil Context")
+	}
 	cfg := config{
 		timeout: DefaultTimeout,
 	}

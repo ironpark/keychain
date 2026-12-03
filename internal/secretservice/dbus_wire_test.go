@@ -250,17 +250,18 @@ func TestSessionBusPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("semicolon fallback skips missing sockets and respects allowAbstract", func(t *testing.T) {
+	t.Run("semicolon fallback skips missing sockets, appends runtime bus, and respects allowAbstract", func(t *testing.T) {
 		env := map[string]string{
+			"XDG_RUNTIME_DIR":          "/run/user/1000",
 			"DBUS_SESSION_BUS_ADDRESS": "unix:path=/does/not/exist;unix:abstract=/tmp/dbus-abs;unix:path=/tmp/my%20bus/sock;unix:path=/custom/second",
 		}
 		gotLinux := SessionBusPaths(func(k string) string { return env[k] }, exists, true)
-		wantLinux := []string{"@/tmp/dbus-abs", "/tmp/my bus/sock", "/custom/second"}
+		wantLinux := []string{"@/tmp/dbus-abs", "/tmp/my bus/sock", "/custom/second", "/run/user/1000/bus"}
 		if !reflect.DeepEqual(gotLinux, wantLinux) {
 			t.Fatalf("linux got %v, want %v", gotLinux, wantLinux)
 		}
 		gotBSD := SessionBusPaths(func(k string) string { return env[k] }, exists, false)
-		wantBSD := []string{"/tmp/my bus/sock", "/custom/second"}
+		wantBSD := []string{"/tmp/my bus/sock", "/custom/second", "/run/user/1000/bus"}
 		if !reflect.DeepEqual(gotBSD, wantBSD) {
 			t.Fatalf("bsd got %v, want %v", gotBSD, wantBSD)
 		}

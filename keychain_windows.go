@@ -134,9 +134,6 @@ func (credentialManager) Set(ctx context.Context, service, account, value string
 	if err := ctx.Err(); err != nil {
 		return mapContextErr(err)
 	}
-	if len(value) > MaxPortableSecretBytes {
-		return fmt.Errorf("%w: value is %d bytes (Windows Credential Manager limit is %d bytes)", ErrTooLarge, len(value), MaxPortableSecretBytes)
-	}
 	targetU16, err := credTargetUTF16(service, account)
 	if err != nil {
 		return err
@@ -152,6 +149,9 @@ func (credentialManager) Set(ctx context.Context, service, account, value string
 			return fmt.Errorf("%w: account is %d UTF-16 code units (Windows limit is %d)", ErrTooLarge, len(userU16)-1, maxUserNameUTF16)
 		}
 		userPtr = &userU16[0]
+	}
+	if len(value) > MaxPortableSecretBytes {
+		return fmt.Errorf("%w: value is %d bytes (Windows Credential Manager limit is %d bytes)", ErrTooLarge, len(value), MaxPortableSecretBytes)
 	}
 
 	blob := []byte(value)
@@ -210,10 +210,10 @@ func mapWindowsError(op string, err error) error {
 		return ErrNotFound
 	}
 	if errors.Is(err, windows.ERROR_CANCELLED) {
-		return fmt.Errorf("%w: Windows Credential Manager %s: %v", ErrDenied, op, err)
+		return fmt.Errorf("%w: Windows Credential Manager %s: %w", ErrDenied, op, err)
 	}
 	if errors.Is(err, errNoSuchLogonSession) {
-		return fmt.Errorf("%w: Windows Credential Manager %s: %v", ErrUnavailable, op, err)
+		return fmt.Errorf("%w: Windows Credential Manager %s: %w", ErrUnavailable, op, err)
 	}
 	return fmt.Errorf("Windows Credential Manager %s: %w", op, err)
 }
