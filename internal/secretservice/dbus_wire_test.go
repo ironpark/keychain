@@ -220,16 +220,38 @@ func TestReadMessageRejectsMalformed(t *testing.T) {
 func TestSessionBusPaths(t *testing.T) {
 	existing := map[string]bool{
 		"/run/user/1000/bus": true,
+		"/tmp/xdg-run/bus":   true,
 		"/tmp/my bus/sock":   true,
 		"/custom/second":     true,
 	}
 	exists := func(p string) bool { return existing[p] }
 
-	t.Run("runtime fallback when unset", func(t *testing.T) {
-		env := map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000"}
-		got := SessionBusPaths(func(k string) string { return env[k] }, exists, true)
+	t.Run("uid runtime fallback when all env vars are unset", func(t *testing.T) {
+		emptyEnv := func(string) string { return "" }
+		got := SessionBusPaths(emptyEnv, exists, 1000, true)
 		if !reflect.DeepEqual(got, []string{"/run/user/1000/bus"}) {
-			t.Fatalf("got %v", got)
+			t.Fatalf("got %v, want [/run/user/1000/bus]", got)
+		}
+		if gotNone := SessionBusPaths(emptyEnv, exists, 9999, true); len(gotNone) != 0 {
+			t.Fatalf("missing uid socket got %v, want empty", gotNone)
+		}
+		if gotNeg := SessionBusPaths(emptyEnv, exists, -1, true); len(gotNeg) != 0 {
+			t.Fatalf("negative uid got %v, want empty", gotNeg)
+		}
+	})
+
+	t.Run("XDG_RUNTIME_DIR preferred over uid fallback and deduplicated when identical", func(t *testing.T) {
+		env := map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000"}
+		got := SessionBusPaths(func(k string) string { return env[k] }, exists, 1000, true)
+		if !reflect.DeepEqual(got, []string{"/run/user/1000/bus"}) {
+			t.Fatalf("dedup got %v", got)
+		}
+
+		env["XDG_RUNTIME_DIR"] = "/tmp/xdg-run"
+		got = SessionBusPaths(func(k string) string { return env[k] }, exists, 1000, true)
+		want := []string{"/tmp/xdg-run/bus", "/run/user/1000/bus"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("xdg+uid got %v, want %v", got, want)
 		}
 	})
 
@@ -238,15 +260,26 @@ func TestSessionBusPaths(t *testing.T) {
 			"XDG_RUNTIME_DIR":          "/run/user/1000",
 			"DBUS_SESSION_BUS_ADDRESS": "unix:runtime=yes",
 		}
-		got := SessionBusPaths(func(k string) string { return env[k] }, exists, true)
+		got := SessionBusPaths(func(k string) string { return env[k] }, exists, 1000, true)
 		if !reflect.DeepEqual(got, []string{"/run/user/1000/bus"}) {
 			t.Fatalf("unix:runtime=yes got %v", got)
 		}
 
 		env["DBUS_SESSION_BUS_ADDRESS"] = "autolaunch:"
-		got = SessionBusPaths(func(k string) string { return env[k] }, exists, true)
+		got = SessionBusPaths(func(k string) string { return env[k] }, exists, 1000, true)
 		if !reflect.DeepEqual(got, []string{"/run/user/1000/bus"}) {
 			t.Fatalf("autolaunch got %v", got)
+		}
+
+		// unix:runtime=yes with no XDG_RUNTIME_DIR still falls back to /run/user/<uid>/bus.
+		got = SessionBusPaths(func(k string) string {
+			if k == "DBUS_SESSION_BUS_ADDRESS" {
+				return "unix:runtime=yes"
+			}
+			return ""
+		}, exists, 1000, true)
+		if !reflect.DeepEqual(got, []string{"/run/user/1000/bus"}) {
+			t.Fatalf("unix:runtime=yes without XDG_RUNTIME_DIR got %v", got)
 		}
 	})
 
@@ -255,12 +288,12 @@ func TestSessionBusPaths(t *testing.T) {
 			"XDG_RUNTIME_DIR":          "/run/user/1000",
 			"DBUS_SESSION_BUS_ADDRESS": "unix:path=/does/not/exist;unix:abstract=/tmp/dbus-abs;unix:path=/tmp/my%20bus/sock;unix:path=/custom/second",
 		}
-		gotLinux := SessionBusPaths(func(k string) string { return env[k] }, exists, true)
+		gotLinux := SessionBusPaths(func(k string) string { return env[k] }, exists, 1000, true)
 		wantLinux := []string{"@/tmp/dbus-abs", "/tmp/my bus/sock", "/custom/second", "/run/user/1000/bus"}
 		if !reflect.DeepEqual(gotLinux, wantLinux) {
 			t.Fatalf("linux got %v, want %v", gotLinux, wantLinux)
 		}
-		gotBSD := SessionBusPaths(func(k string) string { return env[k] }, exists, false)
+		gotBSD := SessionBusPaths(func(k string) string { return env[k] }, exists, 1000, false)
 		wantBSD := []string{"/tmp/my bus/sock", "/custom/second", "/run/user/1000/bus"}
 		if !reflect.DeepEqual(gotBSD, wantBSD) {
 			t.Fatalf("bsd got %v, want %v", gotBSD, wantBSD)

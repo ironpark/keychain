@@ -52,19 +52,25 @@ type security struct {
 	cfRelease          func(ref uintptr)
 	cfStringUTF8       func(str uintptr, buf *byte, n int, enc uint32) bool
 
-	itemAdd      func(attrs uintptr, result uintptr) int32
-	itemCopy     func(query uintptr, result *uintptr) int32
-	itemUpdate   func(query, attrs uintptr) int32
-	itemDelete   func(query uintptr) int32
-	errorMessage func(status int32, reserved uintptr) uintptr
-	copyDefault  func(keychain *uintptr) int32 // optional; nil if symbol unavailable
+	itemAdd        func(attrs uintptr, result uintptr) int32
+	itemCopy       func(query uintptr, result *uintptr) int32
+	itemUpdate     func(query, attrs uintptr) int32
+	itemDelete     func(query uintptr) int32
+	itemModifyData func(itemRef uintptr, attrList uintptr, length uint32, data *byte) int32 // optional; nil if symbol unavailable
+	errorMessage   func(status int32, reserved uintptr) uintptr
+	copyDefault    func(keychain *uintptr) int32 // optional; nil if symbol unavailable
 
-	keyCB, valueCB                     uintptr // CFDictionary callback structs, by address
-	cfTrue                             uintptr
-	class, genericPassword             uintptr
-	service, account, label, valueData uintptr
-	returnData, matchLimit, limitOne   uintptr
+	keyCB, valueCB                              uintptr // CFDictionary callback structs, by address
+	cfTrue                                      uintptr
+	class, genericPassword                      uintptr
+	service, account, label, valueData          uintptr
+	returnData, returnRef, matchLimit, limitOne uintptr
 }
+
+// emptySecretByte supplies a non-NULL data pointer for length-0 calls to
+// SecKeychainItemModifyAttributesAndData, which treats NULL data as "do not
+// modify" rather than clearing the item's payload to 0 bytes.
+var emptySecretByte byte
 
 // loadGlobal reads a framework's exported pointer constant from its symbol address.
 func loadGlobal(lib uintptr, name string) (uintptr, error) {
@@ -121,6 +127,11 @@ var loadSecurity = sync.OnceValues(func() (*security, error) {
 	if sym, err := purego.Dlsym(sec, "SecKeychainCopyDefault"); err == nil && sym != 0 {
 		purego.RegisterFunc(&s.copyDefault, sym)
 	}
+	// Optional symbol for in-place 0-byte password updates on the file-based
+	// login keychain (preserving existing items and ACLs).
+	if sym, err := purego.Dlsym(sec, "SecKeychainItemModifyAttributesAndData"); err == nil && sym != 0 {
+		purego.RegisterFunc(&s.itemModifyData, sym)
+	}
 
 	if s.keyCB, err = purego.Dlsym(cf, "kCFTypeDictionaryKeyCallBacks"); err != nil {
 		return nil, err
@@ -141,6 +152,7 @@ var loadSecurity = sync.OnceValues(func() (*security, error) {
 		{sec, "kSecAttrLabel", &s.label},
 		{sec, "kSecValueData", &s.valueData},
 		{sec, "kSecReturnData", &s.returnData},
+		{sec, "kSecReturnRef", &s.returnRef},
 		{sec, "kSecMatchLimit", &s.matchLimit},
 		{sec, "kSecMatchLimitOne", &s.limitOne},
 	} {
@@ -365,18 +377,6 @@ func (k macKeychain) Set(ctx context.Context, service, account, value string) er
 	}
 	defer s.cfRelease(data)
 
-	q, free, err := k.query(service, account)
-	if err != nil {
-		return err
-	}
-	defer free()
-
-	attrs := s.dict(s.valueData, data)
-	if attrs == 0 {
-		return errors.New("macOS Keychain: failed to allocate attributes CFDictionary")
-	}
-	defer s.cfRelease(attrs)
-
 	label := s.cfString(service + ": " + account)
 	if label == 0 {
 		return errors.New("macOS Keychain: failed to allocate CFString for label")
@@ -389,26 +389,85 @@ func (k macKeychain) Set(ctx context.Context, service, account, value string) er
 	}
 	defer freeAdd()
 
+	if len(value) == 0 {
+		return k.setEmpty(service, account, add)
+	}
+
+	q, free, err := k.query(service, account)
+	if err != nil {
+		return err
+	}
+	defer free()
+
+	attrs := s.dict(s.valueData, data)
+	if attrs == 0 {
+		return errors.New("macOS Keychain: failed to allocate attributes CFDictionary")
+	}
+	defer s.cfRelease(attrs)
+
 	// Bounded retry loop handles concurrent create/delete races.
-	//
-	// Note: on macOS's file-based login keychain, SecItemUpdate with an empty
-	// (0-byte) CFData silently leaves the existing password bytes unchanged
-	// because CFDataGetBytePtr returns NULL for length 0 and the underlying
-	// SecKeychainItemModifyAttributesAndData treats NULL data as "do not
-	// modify". For empty values we therefore replace via Delete + Add.
 	var lastStatus int32
 	for range 3 {
-		if len(value) == 0 {
-			switch st := s.itemDelete(q); st {
-			case errSecSuccess, errSecItemNotFound:
-			default:
-				return s.statusError("write", st)
-			}
-		} else {
-			switch st := s.itemUpdate(q, attrs); st {
+		switch st := s.itemUpdate(q, attrs); st {
+		case errSecSuccess:
+			return nil
+		case errSecItemNotFound:
+		default:
+			return s.statusError("write", st)
+		}
+
+		switch st := s.itemAdd(add, 0); st {
+		case errSecSuccess:
+			return nil
+		case errSecDuplicateItem:
+			lastStatus = st
+			continue
+		default:
+			return s.statusError("write", st)
+		}
+	}
+	return s.statusError("write", lastStatus)
+}
+
+// setEmpty stores a zero-length secret without deleting an existing item.
+//
+// On macOS's file-based login keychain, SecItemUpdate with a 0-byte CFData
+// silently leaves the existing password bytes unchanged because
+// CFDataGetBytePtr returns NULL for length 0 and the underlying
+// SecKeychainItemModifyAttributesAndData treats NULL data as "do not modify".
+// Looking up the existing item's SecKeychainItemRef via kSecReturnRef and
+// invoking SecKeychainItemModifyAttributesAndData directly with length 0 and a
+// non-NULL pointer updates the payload in place, preserving the item and its
+// ACL (and leaving the original value intact on failure).
+func (k macKeychain) setEmpty(service, account string, add uintptr) error {
+	s := k.s
+	refQuery, freeRef, err := k.query(service, account, s.returnRef, s.cfTrue, s.matchLimit, s.limitOne)
+	if err != nil {
+		return err
+	}
+	defer freeRef()
+
+	var lastStatus int32
+	for range 3 {
+		if s.itemModifyData != nil {
+			var itemRef uintptr
+			switch st := s.itemCopy(refQuery, &itemRef); st {
 			case errSecSuccess:
-				return nil
+				if itemRef == 0 {
+					return errors.New("macOS Keychain write: SecItemCopyMatching returned nil item reference")
+				}
+				st = s.itemModifyData(itemRef, 0, 0, &emptySecretByte)
+				s.cfRelease(itemRef)
+				switch st {
+				case errSecSuccess:
+					return nil
+				case errSecItemNotFound:
+					// Item disappeared concurrently; fall through to SecItemAdd.
+				default:
+					return s.statusError("write", st)
+				}
 			case errSecItemNotFound:
+				// Does not exist yet; create via SecItemAdd below.
 			default:
 				return s.statusError("write", st)
 			}
@@ -418,6 +477,9 @@ func (k macKeychain) Set(ctx context.Context, service, account, value string) er
 		case errSecSuccess:
 			return nil
 		case errSecDuplicateItem:
+			if s.itemModifyData == nil {
+				return fmt.Errorf("%w: macOS Keychain cannot update an existing item to an empty value without SecKeychainItemModifyAttributesAndData", ErrUnsupported)
+			}
 			lastStatus = st
 			continue
 		default:

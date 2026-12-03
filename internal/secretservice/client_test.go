@@ -23,38 +23,43 @@ type fakeItem struct {
 }
 
 type fakeSecretServer struct {
-	mu              sync.Mutex
-	owned           bool
-	ownerUniqueName string
-	activatable     []string
-	defaultAlias    string
-	collections     []string
-	items           map[string]*fakeItem
-	nextItem        int
-	requireUnlock   bool
-	dismissUnlock   bool
-	failUnlockEmpty bool
-	requireCreate   bool
-	dismissCreate   bool
-	spoofPrompt     bool
-	rejectFirstAuth bool
-	hangMethod      string
-	errorMethod     map[string]BusError
-	serverSerial    atomic.Uint32
-	sessionsClosed  int
-	activeSessions  int
-	unlockPromptCnt int
-	lastContentType string
+	mu               sync.Mutex
+	owned            bool
+	ownerUniqueName  string
+	activatable      []string
+	defaultAlias     string
+	collections      []string
+	items            map[string]*fakeItem
+	nextItem         int
+	requireUnlock    bool
+	dismissUnlock    bool
+	failUnlockEmpty  bool
+	requireCreate    bool
+	dismissCreate    bool
+	spoofPrompt      bool
+	rejectFirstAuth  bool
+	hangMethod       string
+	errorMethod      map[string]BusError
+	failUnlockTarget map[string]bool
+	searchLockedCols map[string]bool
+	unlockedTargets  []string
+	serverSerial     atomic.Uint32
+	sessionsClosed   int
+	activeSessions   int
+	unlockPromptCnt  int
+	lastContentType  string
 }
 
 func newFakeSecretServer() *fakeSecretServer {
 	return &fakeSecretServer{
-		owned:           true,
-		ownerUniqueName: ":1.42",
-		defaultAlias:    LoginCollectionPath,
-		collections:     []string{LoginCollectionPath},
-		items:           make(map[string]*fakeItem),
-		errorMethod:     make(map[string]BusError),
+		owned:            true,
+		ownerUniqueName:  ":1.42",
+		defaultAlias:     LoginCollectionPath,
+		collections:      []string{LoginCollectionPath},
+		items:            make(map[string]*fakeItem),
+		errorMethod:      make(map[string]BusError),
+		failUnlockTarget: make(map[string]bool),
+		searchLockedCols: make(map[string]bool),
 	}
 }
 
@@ -242,9 +247,20 @@ func (s *fakeSecretServer) serve(conn net.Conn) {
 		case ServiceIface + ".Unlock":
 			targets := asStrings(req.Body[0])
 			s.mu.Lock()
+			s.unlockedTargets = append(s.unlockedTargets, targets...)
 			needPrompt := s.requireUnlock
 			dismiss := s.dismissUnlock
 			failEmpty := s.failUnlockEmpty
+			for _, tgt := range targets {
+				if s.failUnlockTarget[tgt] {
+					failEmpty = true
+				}
+			}
+			if !failEmpty && !dismiss {
+				for _, tgt := range targets {
+					delete(s.searchLockedCols, tgt)
+				}
+			}
 			if needPrompt {
 				s.requireUnlock = false
 				s.unlockPromptCnt++
@@ -293,13 +309,21 @@ func (s *fakeSecretServer) serve(conn net.Conn) {
 		case CollectionIface + ".SearchItems":
 			attrs := decodeStringMap(req.Body[0])
 			var found []string
+			prefix := req.Path + "/"
 			s.mu.Lock()
-			for _, it := range s.items {
-				if it.service == attrs["service"] && it.account == attrs["username"] {
-					found = append(found, it.path)
+			locked := s.searchLockedCols[req.Path]
+			if !locked {
+				for _, it := range s.items {
+					if strings.HasPrefix(it.path, prefix) && it.service == attrs["service"] && it.account == attrs["username"] {
+						found = append(found, it.path)
+					}
 				}
 			}
 			s.mu.Unlock()
+			if locked {
+				replyErr(req, "org.freedesktop.Secret.Error.IsLocked", "collection locked")
+				continue
+			}
 			reply(req, "ao", found)
 		case CollectionIface + ".CreateItem":
 			props := decodeVariantMap(req.Body[0])
@@ -307,6 +331,7 @@ func (s *fakeSecretServer) serve(conn net.Conn) {
 			secretFields := req.Body[1].([]any)
 			val := append([]byte(nil), secretFields[2].([]byte)...)
 			ct := secretFields[3].(string)
+			prefix := req.Path + "/"
 
 			s.mu.Lock()
 			s.lastContentType = ct
@@ -318,7 +343,7 @@ func (s *fakeSecretServer) serve(conn net.Conn) {
 			var itemPath string
 			if !dismiss {
 				for _, it := range s.items {
-					if !it.extraAttr && it.service == attrs["service"] && it.account == attrs["username"] {
+					if !it.extraAttr && strings.HasPrefix(it.path, prefix) && it.service == attrs["service"] && it.account == attrs["username"] {
 						it.value = val
 						it.contentType = ct
 						itemPath = it.path
@@ -755,6 +780,193 @@ func TestClientContextTimeoutCancelAndBackground(t *testing.T) {
 		}
 		if got, err := c.Get(ctx, "svc", "acct"); err != nil || got != "no-timeout-val" {
 			t.Fatalf("Get with Background = (%q, %v)", got, err)
+		}
+	})
+}
+
+func TestClientTwoCollectionLegacyLoginCompatibility(t *testing.T) {
+	const customCol = "/org/freedesktop/secrets/collection/custom"
+
+	newTwoColServer := func() *fakeSecretServer {
+		srv := newFakeSecretServer()
+		srv.defaultAlias = customCol
+		srv.collections = []string{customCol, LoginCollectionPath}
+		return srv
+	}
+
+	t.Run("reads legacy login item and migrates on Set", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
+		srv := newTwoColServer()
+		legacyPath := LoginCollectionPath + "/legacy1"
+		srv.items[legacyPath] = &fakeItem{
+			path:        legacyPath,
+			service:     "svc",
+			account:     "acct",
+			value:       []byte("legacy-secret"),
+			contentType: "text/plain",
+		}
+		c, done := srv.start(t, ctx)
+		defer done()
+
+		got, err := c.Get(ctx, "svc", "acct")
+		if err != nil || got != "legacy-secret" {
+			t.Fatalf("Get legacy = (%q, %v), want (legacy-secret, nil)", got, err)
+		}
+
+		// Set writes to primary (custom) and removes stale copy in login.
+		if err := c.Set(ctx, "svc", "acct", "migrated-secret"); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		srv.mu.Lock()
+		_, legacyStillThere := srv.items[legacyPath]
+		totalItems := len(srv.items)
+		var customFound bool
+		for p := range srv.items {
+			if strings.HasPrefix(p, customCol+"/") {
+				customFound = true
+			}
+		}
+		srv.mu.Unlock()
+		if legacyStillThere {
+			t.Fatal("stale legacy item in /collection/login was not removed after Set")
+		}
+		if !customFound || totalItems != 1 {
+			t.Fatalf("expected 1 item in %s, got customFound=%v total=%d", customCol, customFound, totalItems)
+		}
+
+		got, err = c.Get(ctx, "svc", "acct")
+		if err != nil || got != "migrated-secret" {
+			t.Fatalf("Get after migration = (%q, %v), want (migrated-secret, nil)", got, err)
+		}
+	})
+
+	t.Run("deletes legacy-only item and purges both collections when duplicated", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
+		srv := newTwoColServer()
+		srv.items[LoginCollectionPath+"/only_legacy"] = &fakeItem{
+			path:        LoginCollectionPath + "/only_legacy",
+			service:     "svc",
+			account:     "legacy-only",
+			value:       []byte("old"),
+			contentType: "text/plain",
+		}
+		srv.items[customCol+"/new"] = &fakeItem{
+			path:        customCol + "/new",
+			service:     "svc",
+			account:     "both",
+			value:       []byte("primary-val"),
+			contentType: "text/plain",
+		}
+		srv.items[LoginCollectionPath+"/old"] = &fakeItem{
+			path:        LoginCollectionPath + "/old",
+			service:     "svc",
+			account:     "both",
+			value:       []byte("legacy-val"),
+			contentType: "text/plain",
+		}
+		c, done := srv.start(t, ctx)
+		defer done()
+
+		// When present in both, primary (default alias) takes precedence.
+		got, err := c.Get(ctx, "svc", "both")
+		if err != nil || got != "primary-val" {
+			t.Fatalf("Get duplicated = (%q, %v), want (primary-val, nil)", got, err)
+		}
+
+		// Delete purges legacy-only item.
+		if err := c.Delete(ctx, "svc", "legacy-only"); err != nil {
+			t.Fatalf("Delete legacy-only: %v", err)
+		}
+		if _, err := c.Get(ctx, "svc", "legacy-only"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get after legacy-only Delete = %v, want ErrNotFound", err)
+		}
+		if err := c.Delete(ctx, "svc", "legacy-only"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("second Delete legacy-only = %v, want ErrNotFound", err)
+		}
+
+		// Delete purges BOTH copies when duplicated across collections.
+		if err := c.Delete(ctx, "svc", "both"); err != nil {
+			t.Fatalf("Delete duplicated: %v", err)
+		}
+		srv.mu.Lock()
+		remaining := len(srv.items)
+		srv.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("expected 0 remaining items after dual-collection Delete, got %d", remaining)
+		}
+		if _, err := c.Get(ctx, "svc", "both"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get after dual-collection Delete = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("miss does not unlock legacy login collection unnecessarily", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
+		srv := newTwoColServer()
+		srv.failUnlockTarget[LoginCollectionPath] = true
+		c, done := srv.start(t, ctx)
+		defer done()
+
+		if _, err := c.Get(ctx, "svc", "missing"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get missing = %v, want ErrNotFound", err)
+		}
+		if err := c.Delete(ctx, "svc", "missing"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Delete missing = %v, want ErrNotFound", err)
+		}
+		srv.mu.Lock()
+		unlocked := append([]string(nil), srv.unlockedTargets...)
+		srv.mu.Unlock()
+		for _, tgt := range unlocked {
+			if tgt == LoginCollectionPath {
+				t.Fatalf("legacy collection %s was unlocked on cache miss: %v", LoginCollectionPath, unlocked)
+			}
+		}
+	})
+
+	t.Run("locked legacy item returns ErrLocked instead of silent ErrNotFound or partial Delete", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
+		srv := newTwoColServer()
+		srv.items[LoginCollectionPath+"/locked1"] = &fakeItem{
+			path:        LoginCollectionPath + "/locked1",
+			service:     "svc",
+			account:     "acct",
+			value:       []byte("secret"),
+			contentType: "text/plain",
+		}
+		srv.failUnlockTarget[LoginCollectionPath] = true
+		c, done := srv.start(t, ctx)
+		defer done()
+
+		if _, err := c.Get(ctx, "svc", "acct"); !errors.Is(err, ErrLocked) {
+			t.Fatalf("Get locked legacy = %v, want ErrLocked", err)
+		}
+		if err := c.Delete(ctx, "svc", "acct"); !errors.Is(err, ErrLocked) {
+			t.Fatalf("Delete locked legacy = %v, want ErrLocked", err)
+		}
+		srv.mu.Lock()
+		_, stillThere := srv.items[LoginCollectionPath+"/locked1"]
+		srv.mu.Unlock()
+		if !stillThere {
+			t.Fatal("legacy item disappeared despite unlock failure")
+		}
+	})
+
+	t.Run("SearchItems IsLocked on legacy unlocks and retries", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
+		srv := newTwoColServer()
+		srv.searchLockedCols[LoginCollectionPath] = true
+		srv.items[LoginCollectionPath+"/behind_lock"] = &fakeItem{
+			path:        LoginCollectionPath + "/behind_lock",
+			service:     "svc",
+			account:     "acct",
+			value:       []byte("unlocked-ok"),
+			contentType: "text/plain",
+		}
+		c, done := srv.start(t, ctx)
+		defer done()
+
+		got, err := c.Get(ctx, "svc", "acct")
+		if err != nil || got != "unlocked-ok" {
+			t.Fatalf("Get after SearchItems IsLocked unlock = (%q, %v), want (unlocked-ok, nil)", got, err)
 		}
 	})
 }

@@ -30,9 +30,10 @@ func openSystem(ctx context.Context, _ config) (Store, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, mapContextErr(err)
 	}
-	paths := secretservice.SessionBusPaths(os.Getenv, fileExists, runtime.GOOS == "linux")
+	uid := os.Geteuid()
+	paths := secretservice.SessionBusPaths(os.Getenv, fileExists, uid, runtime.GOOS == "linux")
 	if len(paths) == 0 {
-		return nil, fmt.Errorf("%w: no D-Bus session bus found (DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR/bus are unavailable)", ErrUnavailable)
+		return nil, fmt.Errorf("%w: no D-Bus session bus found (DBUS_SESSION_BUS_ADDRESS, $XDG_RUNTIME_DIR/bus, and /run/user/%d/bus are unavailable)", ErrUnavailable, uid)
 	}
 	var lastErr error
 	for _, busPath := range paths {

@@ -74,17 +74,35 @@ func (c *Client) Probe(ctx context.Context) error {
 }
 
 // Get reads the secret stored under (service, account).
+// If the "default" alias points to a collection other than /collection/login
+// while /collection/login also exists, Get checks the default collection first
+// and falls back to /collection/login for secrets written by legacy clients
+// (such as zalando/go-keyring).
 func (c *Client) Get(ctx context.Context, service, account string) (string, error) {
-	col, err := c.defaultCollection(ctx)
+	primary, legacy, err := c.resolveCollections(ctx)
 	if err != nil {
 		return "", err
 	}
-	if err := c.unlock(ctx, col); err != nil {
+	if err := c.unlock(ctx, primary); err != nil {
 		return "", err
 	}
-	items, err := c.searchItems(ctx, col, service, account)
+	items, err := c.searchItems(ctx, primary, service, account)
 	if err != nil {
 		return "", err
+	}
+	if len(items) == 0 && legacy != "" {
+		legacyItems, unlocked, lerr := c.searchLegacy(ctx, legacy, service, account)
+		if lerr != nil {
+			return "", lerr
+		}
+		if len(legacyItems) > 0 {
+			if !unlocked {
+				if err := c.unlock(ctx, legacy); err != nil {
+					return "", err
+				}
+			}
+			items = legacyItems
+		}
 	}
 	if len(items) == 0 {
 		return "", ErrNotFound
@@ -117,18 +135,21 @@ func (c *Client) Get(ctx context.Context, service, account string) (string, erro
 	return string(raw), nil
 }
 
-// Set creates or replaces the secret stored under (service, account).
-// If no collection exists yet in the Secret Service, Set creates the default
-// "Login" collection with alias "default".
+// Set creates or replaces the secret stored under (service, account) in the
+// default collection. If no collection exists yet in the Secret Service, Set
+// creates the default "Login" collection with alias "default". When a separate
+// legacy /collection/login also exists, any stale matching copy there is
+// removed after the primary write succeeds.
 func (c *Client) Set(ctx context.Context, service, account, value string) error {
-	col, err := c.defaultCollection(ctx)
+	primary, legacy, err := c.resolveCollections(ctx)
 	if errors.Is(err, ErrNotFound) {
-		col, err = c.createDefaultCollection(ctx)
+		primary, err = c.createDefaultCollection(ctx)
+		legacy = ""
 	}
 	if err != nil {
 		return err
 	}
-	if err := c.unlock(ctx, col); err != nil {
+	if err := c.unlock(ctx, primary); err != nil {
 		return err
 	}
 	session, err := c.openSession(ctx)
@@ -155,7 +176,7 @@ func (c *Client) Set(ctx context.Context, service, account, value string) error 
 	defer clear(valBytes)
 	secret := []any{session, []byte{}, valBytes, contentType}
 
-	reply, err := c.conn.Call(ctx, ServiceName, col, CollectionIface, "CreateItem", "a{sv}(oayays)b", props, secret, true)
+	reply, err := c.conn.Call(ctx, ServiceName, primary, CollectionIface, "CreateItem", "a{sv}(oayays)b", props, secret, true)
 	if err != nil {
 		return mapBusErr(err)
 	}
@@ -177,10 +198,10 @@ func (c *Client) Set(ctx context.Context, service, account, value string) error 
 		return errors.New("secret service: CreateItem did not create an item")
 	}
 
-	// Remove any extra pre-existing matching items (for instance created by
-	// libsecret/secret-tool with additional attributes like xdg:schema that
-	// CreateItem's exact-attribute replace=true did not overwrite).
-	if matches, err := c.searchItems(ctx, col, service, account); err == nil {
+	// Remove any extra pre-existing matching items in primary (for instance
+	// created by libsecret/secret-tool with additional attributes like
+	// xdg:schema that CreateItem's exact-attribute replace=true did not overwrite).
+	if matches, err := c.searchItems(ctx, primary, service, account); err == nil {
 		for _, m := range matches {
 			if m == itemPath {
 				continue
@@ -188,25 +209,38 @@ func (c *Client) Set(ctx context.Context, service, account, value string) error 
 			_ = c.deleteItem(ctx, m)
 		}
 	}
+	// If a separate legacy login collection exists, remove any stale matching
+	// copy there after the primary write succeeded so the secret is cleanly
+	// migrated to the default collection without leaving duplicates behind.
+	if legacy != "" {
+		if matches, unlocked, err := c.searchLegacy(ctx, legacy, service, account); err == nil && len(matches) > 0 {
+			if unlocked || c.unlock(ctx, legacy) == nil {
+				for _, m := range matches {
+					if m == itemPath {
+						continue
+					}
+					_ = c.deleteItem(ctx, m)
+				}
+			}
+		}
+	}
 	return nil
 }
 
 // Delete removes every secret matching (service, account) in the default
-// collection.
+// collection and, if a separate legacy /collection/login exists, also removes
+// any matching legacy copy there.
 func (c *Client) Delete(ctx context.Context, service, account string) error {
-	col, err := c.defaultCollection(ctx)
+	primary, legacy, err := c.resolveCollections(ctx)
 	if err != nil {
 		return err
 	}
-	if err := c.unlock(ctx, col); err != nil {
+	if err := c.unlock(ctx, primary); err != nil {
 		return err
 	}
-	items, err := c.searchItems(ctx, col, service, account)
+	items, err := c.searchItems(ctx, primary, service, account)
 	if err != nil {
 		return err
-	}
-	if len(items) == 0 {
-		return ErrNotFound
 	}
 	deleted := 0
 	for _, item := range items {
@@ -217,6 +251,28 @@ func (c *Client) Delete(ctx context.Context, service, account string) error {
 			return err
 		}
 		deleted++
+	}
+	if legacy != "" {
+		legacyItems, unlocked, err := c.searchLegacy(ctx, legacy, service, account)
+		if err != nil {
+			return err
+		}
+		if len(legacyItems) > 0 {
+			if !unlocked {
+				if err := c.unlock(ctx, legacy); err != nil {
+					return err
+				}
+			}
+			for _, item := range legacyItems {
+				if err := c.deleteItem(ctx, item); err != nil {
+					if errors.Is(err, ErrNotFound) {
+						continue
+					}
+					return err
+				}
+				deleted++
+			}
+		}
 	}
 	if deleted == 0 {
 		return ErrNotFound
@@ -241,41 +297,83 @@ func (c *Client) deleteItem(ctx context.Context, itemPath string) error {
 	return nil
 }
 
-// defaultCollection resolves the collection to operate on:
+// resolveCollections resolves the primary collection to operate on, plus an
+// optional legacy collection (/org/freedesktop/secrets/collection/login) when
+// "default" points to a different collection while /collection/login also
+// exists (for compatibility with tools such as zalando/go-keyring that always
+// prefer /collection/login):
 //  1. Service.ReadAlias("default") if it resolves to a real collection path.
 //  2. /org/freedesktop/secrets/collection/login if listed in Collections.
 //  3. First collection listed in Collections (e.g. locked KeePassXC DB).
 //  4. ErrNotFound when Collections is explicitly empty (no collections created yet).
 //  5. /org/freedesktop/secrets/aliases/default fallback if Properties.Get fails.
-func (c *Client) defaultCollection(ctx context.Context) (string, error) {
+func (c *Client) resolveCollections(ctx context.Context) (primary, legacy string, err error) {
 	if reply, err := c.conn.Call(ctx, ServiceName, ServicePath, ServiceIface, "ReadAlias", "s", "default"); err == nil && len(reply.Body) > 0 {
 		if p, ok := reply.Body[0].(string); ok && p != "" && p != NoPromptPath {
-			return p, nil
+			if p == LoginCollectionPath || p == DefaultCollectionPath {
+				return p, "", nil
+			}
+			cols, ok, err := c.listCollections(ctx)
+			if err != nil {
+				return "", "", err
+			}
+			if ok && slices.Contains(cols, LoginCollectionPath) {
+				return p, LoginCollectionPath, nil
+			}
+			return p, "", nil
 		}
 	}
 	if ctx.Err() != nil {
-		return "", mapCtxErr(ctx.Err())
+		return "", "", mapCtxErr(ctx.Err())
 	}
+	cols, ok, err := c.listCollections(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if !ok {
+		return DefaultCollectionPath, "", nil
+	}
+	if slices.Contains(cols, LoginCollectionPath) {
+		return LoginCollectionPath, "", nil
+	}
+	if len(cols) > 0 {
+		return cols[0], "", nil
+	}
+	return "", "", ErrNotFound
+}
+
+func (c *Client) listCollections(ctx context.Context) ([]string, bool, error) {
 	reply, err := c.conn.Call(ctx, ServiceName, ServicePath, propsIface, "Get", "ss", ServiceIface, "Collections")
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", mapCtxErr(ctx.Err())
+			return nil, false, mapCtxErr(ctx.Err())
 		}
-		return DefaultCollectionPath, nil
+		return nil, false, nil
 	}
 	if len(reply.Body) > 0 {
 		if v, ok := reply.Body[0].(Variant); ok {
-			cols := asStrings(v.Val)
-			if slices.Contains(cols, LoginCollectionPath) {
-				return LoginCollectionPath, nil
-			}
-			if len(cols) > 0 {
-				return cols[0], nil
-			}
-			return "", ErrNotFound
+			return asStrings(v.Val), true, nil
 		}
 	}
-	return DefaultCollectionPath, nil
+	return nil, false, nil
+}
+
+// searchLegacy searches a secondary legacy collection without unlocking it
+// unless SearchItems itself reports IsLocked. Missing collections are treated
+// as empty.
+func (c *Client) searchLegacy(ctx context.Context, col, service, account string) (items []string, unlocked bool, err error) {
+	items, err = c.searchItems(ctx, col, service, account)
+	if errors.Is(err, ErrLocked) {
+		if uerr := c.unlock(ctx, col); uerr != nil {
+			return nil, false, uerr
+		}
+		unlocked = true
+		items, err = c.searchItems(ctx, col, service, account)
+	}
+	if errors.Is(err, ErrNotFound) {
+		return nil, unlocked, nil
+	}
+	return items, unlocked, err
 }
 
 func (c *Client) createDefaultCollection(ctx context.Context) (string, error) {

@@ -350,13 +350,13 @@ func (b *Conn) closedErr() error {
 }
 
 // SessionBusPaths returns candidate Unix socket addresses for the user's
-// D-Bus session bus, in preference order, from DBUS_SESSION_BUS_ADDRESS
-// and $XDG_RUNTIME_DIR/bus.
+// D-Bus session bus, in preference order, from DBUS_SESSION_BUS_ADDRESS,
+// $XDG_RUNTIME_DIR/bus, and /run/user/<uid>/bus (when uid >= 0).
 //
 // When allowAbstract is true (Linux), unix:abstract=... entries are
 // included with a leading "@" suitable for net.Dial("unix", ...). On BSDs
 // where abstract Unix sockets do not exist, pass allowAbstract=false.
-func SessionBusPaths(getenv func(string) string, exists func(string) bool, allowAbstract bool) []string {
+func SessionBusPaths(getenv func(string) string, exists func(string) bool, uid int, allowAbstract bool) []string {
 	var out []string
 	seen := make(map[string]bool)
 	add := func(p string) {
@@ -366,27 +366,35 @@ func SessionBusPaths(getenv func(string) string, exists func(string) bool, allow
 		seen[p] = true
 		out = append(out, p)
 	}
-
-	runtimeBus := func() string {
-		if dir := getenv("XDG_RUNTIME_DIR"); dir != "" {
-			if p := path.Join(dir, "bus"); exists(p) {
-				return p
-			}
+	get := func(k string) string {
+		if getenv == nil {
+			return ""
 		}
-		return ""
+		return getenv(k)
 	}
 
-	if addr := getenv("DBUS_SESSION_BUS_ADDRESS"); addr != "" {
-		for _, cand := range ParseBusAddresses(addr, getenv, allowAbstract) {
+	if addr := get("DBUS_SESSION_BUS_ADDRESS"); addr != "" {
+		for _, cand := range ParseBusAddresses(addr, get, allowAbstract) {
 			if strings.HasPrefix(cand, "@") || exists(cand) {
 				add(cand)
 			}
 		}
 	}
-	// Always append $XDG_RUNTIME_DIR/bus as a deduplicated final fallback so
-	// sessions with a stale DBUS_SESSION_BUS_ADDRESS (e.g. re-attached tmux)
-	// or an unreachable abstract socket can still reach a live runtime bus.
-	add(runtimeBus())
+	// Always append $XDG_RUNTIME_DIR/bus and /run/user/<uid>/bus as deduplicated
+	// final fallbacks so sessions with a stale DBUS_SESSION_BUS_ADDRESS (e.g.
+	// re-attached tmux), an unreachable abstract socket, or minimal-environment
+	// launchers (neither DBUS_SESSION_BUS_ADDRESS nor XDG_RUNTIME_DIR set) can
+	// still reach a live session bus.
+	if dir := get("XDG_RUNTIME_DIR"); dir != "" {
+		if p := path.Join(dir, "bus"); exists(p) {
+			add(p)
+		}
+	}
+	if uid >= 0 {
+		if p := fmt.Sprintf("/run/user/%d/bus", uid); exists(p) {
+			add(p)
+		}
+	}
 	return out
 }
 
