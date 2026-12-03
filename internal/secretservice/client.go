@@ -1,0 +1,440 @@
+package secretservice
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	dbusService   = "org.freedesktop.DBus"
+	dbusPath      = "/org/freedesktop/DBus"
+	dbusInterface = "org.freedesktop.DBus"
+	propsIface    = "org.freedesktop.DBus.Properties"
+
+	ServiceName     = "org.freedesktop.secrets"
+	ServicePath     = "/org/freedesktop/secrets"
+	ServiceIface    = "org.freedesktop.Secret.Service"
+	CollectionIface = "org.freedesktop.Secret.Collection"
+	ItemIface       = "org.freedesktop.Secret.Item"
+	SessionIface    = "org.freedesktop.Secret.Session"
+	PromptIface     = "org.freedesktop.Secret.Prompt"
+
+	LoginCollectionPath   = "/org/freedesktop/secrets/collection/login"
+	DefaultCollectionPath = "/org/freedesktop/secrets/aliases/default"
+	NoPromptPath          = "/"
+)
+
+// Sentinel errors returned by Client, mapped by the parent keychain package.
+var (
+	ErrNotFound    = errors.New("secret not found")
+	ErrUnavailable = errors.New("secret service unavailable")
+	ErrDenied      = errors.New("secret service prompt dismissed")
+	ErrLocked      = errors.New("secret service collection or item is locked")
+	ErrTimeout     = errors.New("secret service operation timed out")
+	ErrTooLarge    = errors.New("secret exceeds D-Bus message size limit")
+)
+
+// Client speaks the freedesktop.org Secret Service protocol over a Conn.
+type Client struct {
+	conn *Conn
+}
+
+// NewClient wraps an authenticated D-Bus connection. All calls inherit
+// conn's overall deadline (or run without timeout when conn has none).
+func NewClient(conn *Conn) *Client {
+	return &Client{conn: conn}
+}
+
+// Probe verifies that org.freedesktop.secrets is running or activatable
+// and answers a non-interactive ReadAlias("default") call in this session.
+func (c *Client) Probe() error {
+	reply, err := c.conn.Call(dbusService, dbusPath, dbusInterface, "NameHasOwner", "s", ServiceName)
+	if err != nil {
+		return mapBusErr(err)
+	}
+	owned := len(reply.Body) > 0 && asBool(reply.Body[0])
+	if !owned {
+		reply, err = c.conn.Call(dbusService, dbusPath, dbusInterface, "ListActivatableNames", "")
+		if err != nil {
+			return mapBusErr(err)
+		}
+		if len(reply.Body) == 0 || !slices.Contains(asStrings(reply.Body[0]), ServiceName) {
+			return fmt.Errorf("%w: %s is not running or activatable in this session", ErrUnavailable, ServiceName)
+		}
+	}
+	// Verify the service actually activates and responds (catches headless
+	// sessions where gnome-keyring is installed/activatable but fails to start).
+	if _, err := c.conn.Call(ServiceName, ServicePath, ServiceIface, "ReadAlias", "s", "default"); err != nil {
+		return mapBusErr(err)
+	}
+	return nil
+}
+
+// Get reads the secret stored under (service, account).
+func (c *Client) Get(service, account string) (string, error) {
+	col, err := c.defaultCollection()
+	if err != nil {
+		return "", err
+	}
+	if err := c.unlock(col); err != nil {
+		return "", err
+	}
+	items, err := c.searchItems(col, service, account)
+	if err != nil {
+		return "", err
+	}
+	if len(items) == 0 {
+		return "", ErrNotFound
+	}
+	item := items[0]
+	if err := c.unlock(item); err != nil {
+		return "", err
+	}
+	session, err := c.openSession()
+	if err != nil {
+		return "", err
+	}
+	defer c.closeSession(session)
+
+	reply, err := c.conn.Call(ServiceName, item, ItemIface, "GetSecret", "o", session)
+	if err != nil {
+		return "", mapBusErr(err)
+	}
+	if len(reply.Body) == 0 {
+		return "", errors.New("secret service: GetSecret returned empty reply")
+	}
+	fields, ok := reply.Body[0].([]any)
+	if !ok || len(fields) < 4 {
+		return "", fmt.Errorf("secret service: unexpected GetSecret payload %T", reply.Body[0])
+	}
+	raw, ok := fields[2].([]byte)
+	if !ok {
+		return "", fmt.Errorf("secret service: unexpected secret value type %T", fields[2])
+	}
+	return string(raw), nil
+}
+
+// Set creates or replaces the secret stored under (service, account).
+func (c *Client) Set(service, account, value string) error {
+	col, err := c.defaultCollection()
+	if err != nil {
+		return err
+	}
+	if err := c.unlock(col); err != nil {
+		return err
+	}
+	session, err := c.openSession()
+	if err != nil {
+		return err
+	}
+	defer c.closeSession(session)
+
+	attrs := []any{
+		DictEntry{Key: "service", Val: service},
+		DictEntry{Key: "username", Val: account},
+	}
+	label := fmt.Sprintf("Password for '%s' on '%s'", account, service)
+	props := []any{
+		DictEntry{Key: ItemIface + ".Label", Val: Variant{Sig: "s", Val: label}},
+		DictEntry{Key: ItemIface + ".Attributes", Val: Variant{Sig: "a{ss}", Val: attrs}},
+	}
+
+	contentType := "text/plain; charset=utf8"
+	if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
+		contentType = "application/octet-stream"
+	}
+	valBytes := []byte(value)
+	defer clear(valBytes)
+	secret := []any{session, []byte{}, valBytes, contentType}
+
+	reply, err := c.conn.Call(ServiceName, col, CollectionIface, "CreateItem", "a{sv}(oayays)b", props, secret, true)
+	if err != nil {
+		return mapBusErr(err)
+	}
+	if len(reply.Body) < 2 {
+		return errors.New("secret service: CreateItem returned incomplete reply")
+	}
+	itemPath, _ := reply.Body[0].(string)
+	prompt, _ := reply.Body[1].(string)
+	if prompt != "" && prompt != NoPromptPath {
+		res, err := c.handlePrompt(prompt)
+		if err != nil {
+			return err
+		}
+		if p, ok := res.Val.(string); ok && p != "" {
+			itemPath = p
+		}
+	}
+	if itemPath == "" || itemPath == NoPromptPath {
+		return errors.New("secret service: CreateItem did not create an item")
+	}
+
+	// Remove any extra pre-existing matching items (for instance created by
+	// libsecret/secret-tool with additional attributes like xdg:schema that
+	// CreateItem's exact-attribute replace=true did not overwrite).
+	if matches, err := c.searchItems(col, service, account); err == nil {
+		for _, m := range matches {
+			if m == itemPath {
+				continue
+			}
+			_ = c.deleteItem(m)
+		}
+	}
+	return nil
+}
+
+// Delete removes every secret matching (service, account) in the default
+// collection.
+func (c *Client) Delete(service, account string) error {
+	col, err := c.defaultCollection()
+	if err != nil {
+		return err
+	}
+	if err := c.unlock(col); err != nil {
+		return err
+	}
+	items, err := c.searchItems(col, service, account)
+	if err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return ErrNotFound
+	}
+	deleted := 0
+	for _, item := range items {
+		if err := c.deleteItem(item); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		deleted++
+	}
+	if deleted == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (c *Client) deleteItem(itemPath string) error {
+	if err := c.unlock(itemPath); err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	reply, err := c.conn.Call(ServiceName, itemPath, ItemIface, "Delete", "")
+	if err != nil {
+		return mapBusErr(err)
+	}
+	if len(reply.Body) > 0 {
+		prompt, _ := reply.Body[0].(string)
+		if _, err := c.handlePrompt(prompt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// defaultCollection resolves the collection to operate on:
+//  1. Service.ReadAlias("default") if it resolves to a real collection path.
+//  2. /org/freedesktop/secrets/collection/login if listed in Collections.
+//  3. First collection listed in Collections (e.g. locked KeePassXC DB).
+//  4. /org/freedesktop/secrets/aliases/default fallback.
+func (c *Client) defaultCollection() (string, error) {
+	if reply, err := c.conn.Call(ServiceName, ServicePath, ServiceIface, "ReadAlias", "s", "default"); err == nil && len(reply.Body) > 0 {
+		if p, ok := reply.Body[0].(string); ok && p != "" && p != NoPromptPath {
+			return p, nil
+		}
+	}
+	reply, err := c.conn.Call(ServiceName, ServicePath, propsIface, "Get", "ss", ServiceIface, "Collections")
+	if err != nil {
+		return DefaultCollectionPath, nil
+	}
+	if len(reply.Body) > 0 {
+		if v, ok := reply.Body[0].(Variant); ok {
+			cols := asStrings(v.Val)
+			if slices.Contains(cols, LoginCollectionPath) {
+				return LoginCollectionPath, nil
+			}
+			if len(cols) > 0 {
+				return cols[0], nil
+			}
+		}
+	}
+	return DefaultCollectionPath, nil
+}
+
+func (c *Client) openSession() (string, error) {
+	reply, err := c.conn.Call(ServiceName, ServicePath, ServiceIface, "OpenSession", "sv", "plain", Variant{Sig: "s", Val: ""})
+	if err != nil {
+		return "", mapBusErr(err)
+	}
+	if len(reply.Body) < 2 {
+		return "", errors.New("secret service: OpenSession returned incomplete reply")
+	}
+	session, ok := reply.Body[1].(string)
+	if !ok || session == "" {
+		return "", errors.New("secret service: OpenSession returned empty session path")
+	}
+	return session, nil
+}
+
+func (c *Client) closeSession(session string) {
+	if c.conn.expired() || c.conn.closedErr() != nil {
+		return
+	}
+	_, _ = c.conn.Call(ServiceName, session, SessionIface, "Close", "")
+}
+
+func (c *Client) searchItems(collection, service, account string) ([]string, error) {
+	attrs := []any{
+		DictEntry{Key: "service", Val: service},
+		DictEntry{Key: "username", Val: account},
+	}
+	reply, err := c.conn.Call(ServiceName, collection, CollectionIface, "SearchItems", "a{ss}", attrs)
+	if err != nil {
+		return nil, mapBusErr(err)
+	}
+	if len(reply.Body) == 0 {
+		return nil, nil
+	}
+	return asStrings(reply.Body[0]), nil
+}
+
+func (c *Client) unlock(target string) error {
+	reply, err := c.conn.Call(ServiceName, ServicePath, ServiceIface, "Unlock", "ao", []string{target})
+	if err != nil {
+		return mapBusErr(err)
+	}
+	if len(reply.Body) < 2 {
+		return errors.New("secret service: Unlock returned incomplete reply")
+	}
+	unlocked := asStrings(reply.Body[0])
+	prompt, _ := reply.Body[1].(string)
+	if prompt != "" && prompt != NoPromptPath {
+		res, err := c.handlePrompt(prompt)
+		if err != nil {
+			return err
+		}
+		unlocked = append(unlocked, asStrings(res.Val)...)
+	}
+	if len(unlocked) == 0 {
+		return fmt.Errorf("%w: could not unlock %s", ErrLocked, target)
+	}
+	return nil
+}
+
+func (c *Client) handlePrompt(promptPath string) (Variant, error) {
+	if promptPath == "" || promptPath == NoPromptPath {
+		return Variant{}, nil
+	}
+	if !ValidObjectPath(promptPath) {
+		return Variant{}, fmt.Errorf("secret service: invalid prompt path %q", promptPath)
+	}
+
+	// Resolve org.freedesktop.secrets's unique bus name so we can verify
+	// that Prompt.Completed comes from the actual Secret Service owner.
+	var owner string
+	if reply, err := c.conn.Call(dbusService, dbusPath, dbusInterface, "GetNameOwner", "s", ServiceName); err == nil && len(reply.Body) > 0 {
+		owner, _ = reply.Body[0].(string)
+	}
+
+	rule := fmt.Sprintf("type='signal',sender='%s',interface='%s',member='Completed',path='%s'", ServiceName, PromptIface, promptPath)
+	// Subscribe locally BEFORE AddMatch and Prompt so Completed can never be missed.
+	ch, cancel := c.conn.Watch(func(m *Message) bool {
+		if m.Interface != PromptIface || m.Member != "Completed" || m.Path != promptPath {
+			return false
+		}
+		if owner != "" && m.Sender != owner {
+			return false
+		}
+		return true
+	})
+	defer cancel()
+
+	if _, err := c.conn.Call(dbusService, dbusPath, dbusInterface, "AddMatch", "s", rule); err != nil {
+		return Variant{}, mapBusErr(err)
+	}
+	defer func() {
+		if !c.conn.expired() && c.conn.closedErr() == nil {
+			_, _ = c.conn.Call(dbusService, dbusPath, dbusInterface, "RemoveMatch", "s", rule)
+		}
+	}()
+
+	if _, err := c.conn.Call(ServiceName, promptPath, PromptIface, "Prompt", "s", ""); err != nil {
+		return Variant{}, mapBusErr(err)
+	}
+
+	var timerCh <-chan time.Time
+	if rem, hasDeadline := c.conn.remaining(); hasDeadline {
+		if rem <= 0 {
+			return Variant{}, fmt.Errorf("%w: prompt %s", ErrTimeout, promptPath)
+		}
+		timer := time.NewTimer(rem)
+		defer timer.Stop()
+		timerCh = timer.C
+	}
+
+	select {
+	case sig := <-ch:
+		if len(sig.Body) < 2 {
+			return Variant{}, errors.New("secret service: Prompt.Completed signal missing arguments")
+		}
+		dismissed, _ := sig.Body[0].(bool)
+		if dismissed {
+			return Variant{}, ErrDenied
+		}
+		res, _ := sig.Body[1].(Variant)
+		return res, nil
+	case <-c.conn.Done():
+		return Variant{}, c.conn.closedErr()
+	case <-timerCh:
+		return Variant{}, fmt.Errorf("%w: prompt %s", ErrTimeout, promptPath)
+	}
+}
+
+func mapBusErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var be *BusError
+	if !errors.As(err, &be) {
+		return err
+	}
+	switch {
+	case be.Name == "org.freedesktop.Secret.Error.IsLocked":
+		return fmt.Errorf("%w: %v", ErrLocked, be)
+	case be.Name == "org.freedesktop.Secret.Error.NoSuchObject":
+		return fmt.Errorf("%w: %v", ErrNotFound, be)
+	case be.Name == "org.freedesktop.DBus.Error.ServiceUnknown",
+		be.Name == "org.freedesktop.DBus.Error.NameHasNoOwner",
+		strings.HasPrefix(be.Name, "org.freedesktop.DBus.Error.Spawn."):
+		return fmt.Errorf("%w: %v", ErrUnavailable, be)
+	default:
+		return err
+	}
+}
+
+func asBool(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+func asStrings(v any) []string {
+	switch items := v.(type) {
+	case []string:
+		return items
+	case []any:
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}

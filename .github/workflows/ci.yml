@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -shuffle=on ./...
+      - name: Test without cgo
+        shell: bash
+        run: CGO_ENABLED=0 go test ./...
+
+  cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: |
+          for p in \
+            linux/amd64 linux/arm64 linux/386 \
+            darwin/amd64 darwin/arm64 \
+            windows/amd64 windows/arm64 windows/386 \
+            freebsd/amd64 dragonfly/amd64 openbsd/amd64 netbsd/amd64 \
+            android/arm64 js/wasm; do
+            os=${p%/*}
+            arch=${p#*/}
+            echo "==> $os/$arch"
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go vet ./...
+            if [ "$os" != "js" ] && [ "$os" != "android" ]; then
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go test -c -o /dev/null .
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go test -c -o /dev/null ./internal/secretservice
+            else
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build ./...
+            fi
+          done
