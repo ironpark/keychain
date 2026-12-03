@@ -3,6 +3,7 @@
 package keychain
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -61,15 +62,18 @@ type winCredential struct {
 
 type credentialManager struct{}
 
-func openSystem(_ config) (Store, error) {
+func openSystem(ctx context.Context, _ config) (Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, mapContextErr(err)
+	}
 	for _, p := range []*windows.LazyProc{procCredReadW, procCredWriteW, procCredDeleteW, procCredFree} {
 		if err := p.Find(); err != nil {
 			return nil, fmt.Errorf("%w: advapi32: %v", ErrUnavailable, err)
 		}
 	}
 	cm := credentialManager{}
-	if _, err := cm.Get(winProbeService, winProbeAccount); err != nil && !errors.Is(err, ErrNotFound) {
-		if errors.Is(err, ErrUnavailable) {
+	if _, err := cm.Get(ctx, winProbeService, winProbeAccount); err != nil && !errors.Is(err, ErrNotFound) {
+		if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
@@ -95,7 +99,10 @@ func credTargetUTF16(service, account string) ([]uint16, error) {
 	return u16, nil
 }
 
-func (credentialManager) Get(service, account string) (string, error) {
+func (credentialManager) Get(ctx context.Context, service, account string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", mapContextErr(err)
+	}
 	targetU16, err := credTargetUTF16(service, account)
 	if err != nil {
 		return "", err
@@ -123,9 +130,12 @@ func (credentialManager) Get(service, account string) (string, error) {
 	return string(unsafe.Slice(cred.CredentialBlob, cred.CredentialBlobSize)), nil
 }
 
-func (credentialManager) Set(service, account, value string) error {
-	if len(value) > MaxWindowsSecretBytes {
-		return fmt.Errorf("%w: value is %d bytes (Windows Credential Manager limit is %d bytes)", ErrTooLarge, len(value), MaxWindowsSecretBytes)
+func (credentialManager) Set(ctx context.Context, service, account, value string) error {
+	if err := ctx.Err(); err != nil {
+		return mapContextErr(err)
+	}
+	if len(value) > MaxPortableSecretBytes {
+		return fmt.Errorf("%w: value is %d bytes (Windows Credential Manager limit is %d bytes)", ErrTooLarge, len(value), MaxPortableSecretBytes)
 	}
 	targetU16, err := credTargetUTF16(service, account)
 	if err != nil {
@@ -172,7 +182,10 @@ func (credentialManager) Set(service, account, value string) error {
 	return nil
 }
 
-func (credentialManager) Delete(service, account string) error {
+func (credentialManager) Delete(ctx context.Context, service, account string) error {
+	if err := ctx.Err(); err != nil {
+		return mapContextErr(err)
+	}
 	targetU16, err := credTargetUTF16(service, account)
 	if err != nil {
 		return err

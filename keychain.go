@@ -1,6 +1,7 @@
 package keychain
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,15 +10,14 @@ import (
 	"unicode/utf8"
 )
 
-// DefaultTimeout bounds each call to the operating system's store, which
-// may block on an interactive unlock or permission dialog that nobody
-// answers.
+// DefaultTimeout bounds each call to the operating system's store when the
+// caller's context does not already carry an earlier deadline.
 const DefaultTimeout = 20 * time.Second
 
-// MaxWindowsSecretBytes is the maximum credential blob length accepted by
-// Windows Credential Manager (CRED_MAX_CREDENTIAL_BLOB_SIZE = 5 * 512).
-// Portable callers should keep secrets within this size.
-const MaxWindowsSecretBytes = 2560
+// MaxPortableSecretBytes is the largest secret value guaranteed to be
+// accepted across all supported operating systems (2560 bytes, matching
+// Windows Credential Manager's CRED_MAX_CREDENTIAL_BLOB_SIZE).
+const MaxPortableSecretBytes = 2560
 
 // Store reads, writes, and deletes secrets keyed by (service, account).
 type Store interface {
@@ -27,31 +27,37 @@ type Store interface {
 	Name() string
 	// Get reads the secret for service and account.
 	// It returns ErrNotFound if no matching secret exists.
-	Get(service, account string) (string, error)
+	Get(ctx context.Context, service, account string) (string, error)
 	// Set writes value for service and account, creating or replacing
 	// any existing entry.
-	Set(service, account, value string) error
+	Set(ctx context.Context, service, account, value string) error
 	// Delete removes the secret for service and account.
 	// It returns ErrNotFound if no matching secret exists.
-	Delete(service, account string) error
+	Delete(ctx context.Context, service, account string) error
 }
 
 var (
 	// ErrNotFound reports that no secret exists for the given service and account.
 	ErrNotFound = errors.New("keychain: secret not found")
 
-	// ErrTimeout reports that the system keychain did not answer within
-	// the configured timeout (for example, while waiting for the user to
-	// unlock it or approve access).
+	// ErrInvalid reports that a service or account key is empty, contains
+	// NUL bytes, or is not valid UTF-8.
+	ErrInvalid = errors.New("keychain: invalid key")
+
+	// ErrTimeout reports that a keychain operation exceeded its deadline
+	// (for example, while waiting for the user to unlock the keychain or
+	// approve access). Timeout errors also wrap context.DeadlineExceeded
+	// when triggered by a context deadline.
 	ErrTimeout = errors.New("keychain: operation timed out")
 
 	// ErrUnsupported reports that this operating system or build target
-	// has no supported system keychain implementation.
+	// has no supported system keychain implementation. System errors on
+	// unsupported targets wrap both ErrUnavailable and ErrUnsupported.
 	ErrUnsupported = fmt.Errorf("keychain: unsupported platform: %w", errors.ErrUnsupported)
 
-	// ErrUnavailable reports that the operating system supports a keychain,
-	// but none is reachable in the current environment (for example, a
-	// headless Linux session with no Secret Service, or a test binary).
+	// ErrUnavailable reports that no system keychain is reachable in the
+	// current environment (for example, an unsupported platform, a headless
+	// Linux session with no Secret Service, or a test binary).
 	ErrUnavailable = errors.New("keychain: system store unavailable")
 
 	// ErrDenied reports that the user canceled or denied an unlock or
@@ -75,9 +81,11 @@ type config struct {
 // Option configures [System].
 type Option func(*config)
 
-// WithTimeout sets the per-operation timeout for [System] (including its
-// initial availability probe) and all subsequent Store calls.
-// A value <= 0 disables timeouts. Defaults to [DefaultTimeout].
+// WithTimeout sets the default per-operation timeout for [System] (including
+// its initial availability probe) and all subsequent Store calls. If a
+// caller's context already carries an earlier deadline, that deadline wins.
+// A value <= 0 disables the default timeout so only the caller's context
+// governs cancellation. Defaults to [DefaultTimeout].
 func WithTimeout(d time.Duration) Option {
 	return func(c *config) {
 		if d < 0 {
@@ -101,7 +109,7 @@ func WithAllowInTests() Option {
 //
 // In `go test` binaries, System returns an error wrapping [ErrUnavailable]
 // unless [WithAllowInTests] is provided.
-func System(opts ...Option) (Store, error) {
+func System(ctx context.Context, opts ...Option) (Store, error) {
 	cfg := config{
 		timeout: DefaultTimeout,
 	}
@@ -113,65 +121,83 @@ func System(opts ...Option) (Store, error) {
 	if testing.Testing() && !cfg.allowInTests {
 		return nil, fmt.Errorf("%w: tests do not access the user's keychain (use keychain.Memory or WithAllowInTests)", ErrUnavailable)
 	}
-	var (
-		store Store
-		err   error
-	)
-	if cfg.timeout > 0 {
-		store, err = callWithin(cfg.timeout, func() (Store, error) {
-			return openSystem(cfg)
-		})
-	} else {
-		store, err = openSystem(cfg)
-	}
+	opCtx, cancel := withOpTimeout(ctx, cfg.timeout)
+	defer cancel()
+
+	store, err := callWithin(opCtx, func() (Store, error) {
+		return openSystem(opCtx, cfg)
+	})
 	if err != nil {
 		return nil, err
 	}
-	if cfg.timeout > 0 {
-		return &timedStore{store: store, timeout: cfg.timeout}, nil
-	}
-	return store, nil
+	return &boundedStore{store: store, timeout: cfg.timeout}, nil
 }
 
-// validateKey ensures service and account are valid UTF-8 strings without
-// NUL bytes, which D-Bus, Win32 UTF-16 APIs, and CFString reject or mangle.
+// validateKey ensures service and account are non-empty valid UTF-8 strings
+// without NUL bytes, enforcing uniform rules across Memory and every OS store.
 func validateKey(service, account string) error {
+	if service == "" {
+		return fmt.Errorf("%w: service must not be empty", ErrInvalid)
+	}
 	if !utf8.ValidString(service) || strings.IndexByte(service, 0) >= 0 {
-		return errors.New("keychain: service must be valid UTF-8 without NUL bytes")
+		return fmt.Errorf("%w: service must be valid UTF-8 without NUL bytes", ErrInvalid)
+	}
+	if account == "" {
+		return fmt.Errorf("%w: account must not be empty", ErrInvalid)
 	}
 	if !utf8.ValidString(account) || strings.IndexByte(account, 0) >= 0 {
-		return errors.New("keychain: account must be valid UTF-8 without NUL bytes")
+		return fmt.Errorf("%w: account must be valid UTF-8 without NUL bytes", ErrInvalid)
 	}
 	return nil
 }
 
-// timedStore bounds each call on an underlying Store. If a blocking OS call
-// (such as a modal macOS Keychain prompt) does not return before timeout,
-// the caller receives ErrTimeout while the blocked goroutine finishes on
-// its own without racing on shared memory.
-type timedStore struct {
+func withOpTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout > 0 {
+		return context.WithTimeout(ctx, timeout)
+	}
+	return ctx, func() {}
+}
+
+func mapContextErr(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrTimeout, err)
+	}
+	return err
+}
+
+// boundedStore applies the configured default timeout and enforces context
+// cancellation around an underlying Store. If a blocking OS call (such as a
+// modal macOS Keychain prompt) does not return before ctx is done, the
+// caller receives ErrTimeout or ctx.Err() without racing on shared memory.
+type boundedStore struct {
 	store   Store
 	timeout time.Duration
 }
 
-func (t *timedStore) Name() string { return t.store.Name() }
+func (b *boundedStore) Name() string { return b.store.Name() }
 
-func (t *timedStore) Get(service, account string) (string, error) {
-	return callWithin(t.timeout, func() (string, error) {
-		return t.store.Get(service, account)
+func (b *boundedStore) Get(ctx context.Context, service, account string) (string, error) {
+	opCtx, cancel := withOpTimeout(ctx, b.timeout)
+	defer cancel()
+	return callWithin(opCtx, func() (string, error) {
+		return b.store.Get(opCtx, service, account)
 	})
 }
 
-func (t *timedStore) Set(service, account, value string) error {
-	_, err := callWithin(t.timeout, func() (struct{}, error) {
-		return struct{}{}, t.store.Set(service, account, value)
+func (b *boundedStore) Set(ctx context.Context, service, account, value string) error {
+	opCtx, cancel := withOpTimeout(ctx, b.timeout)
+	defer cancel()
+	_, err := callWithin(opCtx, func() (struct{}, error) {
+		return struct{}{}, b.store.Set(opCtx, service, account, value)
 	})
 	return err
 }
 
-func (t *timedStore) Delete(service, account string) error {
-	_, err := callWithin(t.timeout, func() (struct{}, error) {
-		return struct{}{}, t.store.Delete(service, account)
+func (b *boundedStore) Delete(ctx context.Context, service, account string) error {
+	opCtx, cancel := withOpTimeout(ctx, b.timeout)
+	defer cancel()
+	_, err := callWithin(opCtx, func() (struct{}, error) {
+		return struct{}{}, b.store.Delete(opCtx, service, account)
 	})
 	return err
 }
@@ -181,19 +207,25 @@ type callResult[T any] struct {
 	err error
 }
 
-func callWithin[T any](timeout time.Duration, fn func() (T, error)) (T, error) {
+func callWithin[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, mapContextErr(err)
+	}
+	// Fast path when ctx cannot be canceled and has no deadline.
+	if ctx.Done() == nil {
+		return fn()
+	}
 	done := make(chan callResult[T], 1)
 	go func() {
 		v, err := fn()
 		done <- callResult[T]{val: v, err: err}
 	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case res := <-done:
 		return res.val, res.err
-	case <-timer.C:
+	case <-ctx.Done():
 		var zero T
-		return zero, fmt.Errorf("%w after %v", ErrTimeout, timeout)
+		return zero, mapContextErr(ctx.Err())
 	}
 }

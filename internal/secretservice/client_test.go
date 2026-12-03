@@ -2,6 +2,7 @@ package secretservice
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -57,7 +58,7 @@ func newFakeSecretServer() *fakeSecretServer {
 	}
 }
 
-func (s *fakeSecretServer) start(t *testing.T, timeout time.Duration) (*Client, func()) {
+func (s *fakeSecretServer) start(t *testing.T, ctx context.Context) (*Client, func()) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	done := make(chan struct{})
@@ -66,11 +67,7 @@ func (s *fakeSecretServer) start(t *testing.T, timeout time.Duration) (*Client, 
 		s.serve(serverConn)
 	}()
 
-	var deadline time.Time
-	if timeout > 0 {
-		deadline = time.Now().Add(timeout)
-	}
-	bus, err := Dial(clientConn, 1000, deadline)
+	bus, err := Dial(ctx, clientConn, 1000)
 	if err != nil {
 		_ = serverConn.Close()
 		<-done
@@ -112,7 +109,6 @@ func (s *fakeSecretServer) serve(conn net.Conn) {
 			continue
 		}
 		if trimmed == "AUTH EXTERNAL" {
-			// Empty-authzid challenge flow: DATA -> client sends DATA -> OK.
 			if _, err := conn.Write([]byte("DATA\r\n")); err != nil {
 				return
 			}
@@ -267,7 +263,6 @@ func (s *fakeSecretServer) serve(conn net.Conn) {
 			s.mu.Unlock()
 			go func() {
 				if spoof {
-					// Emit a spoofed dismissed signal from a different bus peer first.
 					writeMsg(&Message{
 						Type:      MsgSignal,
 						Sender:    ":1.666",
@@ -315,8 +310,6 @@ func (s *fakeSecretServer) serve(conn net.Conn) {
 			}
 			var itemPath string
 			if !dismiss {
-				// Simulate Secret Service exact-attribute match: only replace items
-				// without extra attributes (items with extraAttr stay separate).
 				for _, it := range s.items {
 					if !it.extraAttr && it.service == attrs["service"] && it.account == attrs["username"] {
 						it.value = val
@@ -342,7 +335,6 @@ func (s *fakeSecretServer) serve(conn net.Conn) {
 			s.mu.Unlock()
 
 			if needPrompt {
-				// Per Secret Service spec, CreateItem prompt Completed result is 'o'.
 				pendingPromptResult = Variant{Sig: "o", Val: itemPath}
 				pendingPromptDismiss = dismiss
 				reply(req, "oo", NoPromptPath, "/org/freedesktop/secrets/prompt/pcreate")
@@ -393,57 +385,69 @@ func decodeVariantMap(v any) map[string]Variant {
 	return out
 }
 
+func testCtx(t *testing.T, d time.Duration) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 func TestClientProbe(t *testing.T) {
 	t.Run("owned", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
-		if err := c.Probe(); err != nil {
+		if err := c.Probe(ctx); err != nil {
 			t.Fatalf("Probe: %v", err)
 		}
 	})
 
 	t.Run("activatable succeeds", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.owned = false
 		srv.activatable = []string{"org.example.Other", ServiceName}
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
-		if err := c.Probe(); err != nil {
+		if err := c.Probe(ctx); err != nil {
 			t.Fatalf("Probe activatable: %v", err)
 		}
 	})
 
 	t.Run("activatable fails on spawn", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.owned = false
 		srv.activatable = []string{ServiceName}
 		srv.errorMethod["ReadAlias"] = BusError{Name: "org.freedesktop.DBus.Error.Spawn.ExecFailed", Message: "no display"}
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
-		if err := c.Probe(); !errors.Is(err, ErrUnavailable) {
+		if err := c.Probe(ctx); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("Probe spawn failure = %v, want ErrUnavailable", err)
 		}
 	})
 
 	t.Run("unavailable", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.owned = false
 		srv.activatable = []string{"org.example.Other"}
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
-		if err := c.Probe(); !errors.Is(err, ErrUnavailable) {
+		if err := c.Probe(ctx); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("Probe unavailable = %v, want ErrUnavailable", err)
 		}
 	})
 }
 
 func TestClientAuthFallbackEmptyAuthzid(t *testing.T) {
+	ctx := testCtx(t, 2*time.Second)
 	srv := newFakeSecretServer()
 	srv.rejectFirstAuth = true
-	c, done := srv.start(t, 2*time.Second)
+	c, done := srv.start(t, ctx)
 	defer done()
-	if err := c.Probe(); err != nil {
+	if err := c.Probe(ctx); err != nil {
 		t.Fatalf("Probe after empty-authzid fallback: %v", err)
 	}
 }
@@ -459,44 +463,44 @@ func TestClientCRUDAndCollectionResolution(t *testing.T) {
 		{"first collection fallback", NoPromptPath, []string{"/org/freedesktop/secrets/collection/kdewallet"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx := testCtx(t, 2*time.Second)
 			srv := newFakeSecretServer()
 			srv.defaultAlias = tc.defaultAlias
 			srv.collections = tc.collections
-			c, done := srv.start(t, 2*time.Second)
+			c, done := srv.start(t, ctx)
 			defer done()
 
-			if _, err := c.Get("com.example.app", "alice"); !errors.Is(err, ErrNotFound) {
+			if _, err := c.Get(ctx, "com.example.app", "alice"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("initial Get = %v, want ErrNotFound", err)
 			}
-			if err := c.Set("com.example.app", "alice", "s3cr3t-1"); err != nil {
+			if err := c.Set(ctx, "com.example.app", "alice", "s3cr3t-1"); err != nil {
 				t.Fatalf("Set: %v", err)
 			}
 			if srv.lastContentType != "text/plain; charset=utf8" {
 				t.Fatalf("text content type = %q", srv.lastContentType)
 			}
-			got, err := c.Get("com.example.app", "alice")
+			got, err := c.Get(ctx, "com.example.app", "alice")
 			if err != nil || got != "s3cr3t-1" {
 				t.Fatalf("Get = (%q, %v), want (s3cr3t-1, nil)", got, err)
 			}
-			// Binary/NUL payload uses application/octet-stream.
 			binVal := "bin-\x00-\xff-secret"
-			if err := c.Set("com.example.app", "alice", binVal); err != nil {
+			if err := c.Set(ctx, "com.example.app", "alice", binVal); err != nil {
 				t.Fatalf("Set binary: %v", err)
 			}
 			if srv.lastContentType != "application/octet-stream" {
 				t.Fatalf("binary content type = %q, want application/octet-stream", srv.lastContentType)
 			}
-			got, err = c.Get("com.example.app", "alice")
+			got, err = c.Get(ctx, "com.example.app", "alice")
 			if err != nil || got != binVal {
 				t.Fatalf("Get binary = (%q, %v)", got, err)
 			}
-			if err := c.Delete("com.example.app", "alice"); err != nil {
+			if err := c.Delete(ctx, "com.example.app", "alice"); err != nil {
 				t.Fatalf("Delete: %v", err)
 			}
-			if _, err := c.Get("com.example.app", "alice"); !errors.Is(err, ErrNotFound) {
+			if _, err := c.Get(ctx, "com.example.app", "alice"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("Get after Delete = %v, want ErrNotFound", err)
 			}
-			if err := c.Delete("com.example.app", "alice"); !errors.Is(err, ErrNotFound) {
+			if err := c.Delete(ctx, "com.example.app", "alice"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("second Delete = %v, want ErrNotFound", err)
 			}
 			srv.mu.Lock()
@@ -511,8 +515,8 @@ func TestClientCRUDAndCollectionResolution(t *testing.T) {
 }
 
 func TestClientMultiMatchOverwriteAndDelete(t *testing.T) {
+	ctx := testCtx(t, 2*time.Second)
 	srv := newFakeSecretServer()
-	// Pre-populate a legacy libsecret-style item with extra attributes (xdg:schema).
 	srv.items["/org/freedesktop/secrets/collection/login/legacy1"] = &fakeItem{
 		path:        "/org/freedesktop/secrets/collection/login/legacy1",
 		service:     "svc",
@@ -521,22 +525,20 @@ func TestClientMultiMatchOverwriteAndDelete(t *testing.T) {
 		contentType: "text/plain",
 		extraAttr:   true,
 	}
-	c, done := srv.start(t, 2*time.Second)
+	c, done := srv.start(t, ctx)
 	defer done()
 
-	// Set should replace and remove the stale extra-attribute item.
-	if err := c.Set("svc", "acct", "fresh-value"); err != nil {
+	if err := c.Set(ctx, "svc", "acct", "fresh-value"); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
 	if len(srv.items) != 1 {
 		t.Fatalf("expected 1 item after Set deduplication, got %d", len(srv.items))
 	}
-	got, err := c.Get("svc", "acct")
+	got, err := c.Get(ctx, "svc", "acct")
 	if err != nil || got != "fresh-value" {
 		t.Fatalf("Get = (%q, %v), want fresh-value", got, err)
 	}
 
-	// Add another duplicate item and confirm Delete removes ALL matching items.
 	srv.items["/org/freedesktop/secrets/collection/login/legacy2"] = &fakeItem{
 		path:        "/org/freedesktop/secrets/collection/login/legacy2",
 		service:     "svc",
@@ -545,26 +547,27 @@ func TestClientMultiMatchOverwriteAndDelete(t *testing.T) {
 		contentType: "text/plain",
 		extraAttr:   true,
 	}
-	if err := c.Delete("svc", "acct"); err != nil {
+	if err := c.Delete(ctx, "svc", "acct"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if _, err := c.Get("svc", "acct"); !errors.Is(err, ErrNotFound) {
+	if _, err := c.Get(ctx, "svc", "acct"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Get after multi-Delete = %v, want ErrNotFound", err)
 	}
 }
 
 func TestClientPromptsAndSenderVerification(t *testing.T) {
 	t.Run("unlock prompt ignores spoofed sender and accepts real owner", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.requireUnlock = true
 		srv.spoofPrompt = true
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
 
-		if err := c.Set("svc", "acct", "val"); err != nil {
+		if err := c.Set(ctx, "svc", "acct", "val"); err != nil {
 			t.Fatalf("Set with spoofed+real unlock prompt: %v", err)
 		}
-		if got, err := c.Get("svc", "acct"); err != nil || got != "val" {
+		if got, err := c.Get(ctx, "svc", "acct"); err != nil || got != "val" {
 			t.Fatalf("Get = (%q, %v)", got, err)
 		}
 		if srv.unlockPromptCnt != 1 {
@@ -573,39 +576,42 @@ func TestClientPromptsAndSenderVerification(t *testing.T) {
 	})
 
 	t.Run("create prompt accepted with object path result", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.requireCreate = true
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
 
-		if err := c.Set("svc", "acct", "val"); err != nil {
+		if err := c.Set(ctx, "svc", "acct", "val"); err != nil {
 			t.Fatalf("Set with create prompt: %v", err)
 		}
-		if got, err := c.Get("svc", "acct"); err != nil || got != "val" {
+		if got, err := c.Get(ctx, "svc", "acct"); err != nil || got != "val" {
 			t.Fatalf("Get = (%q, %v)", got, err)
 		}
 	})
 
 	t.Run("unlock prompt dismissed", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.requireUnlock = true
 		srv.dismissUnlock = true
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
 
-		if err := c.Set("svc", "acct", "val"); !errors.Is(err, ErrDenied) {
+		if err := c.Set(ctx, "svc", "acct", "val"); !errors.Is(err, ErrDenied) {
 			t.Fatalf("Set with dismissed unlock = %v, want ErrDenied", err)
 		}
 	})
 
 	t.Run("create prompt dismissed", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.requireCreate = true
 		srv.dismissCreate = true
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
 
-		if err := c.Set("svc", "acct", "val"); !errors.Is(err, ErrDenied) {
+		if err := c.Set(ctx, "svc", "acct", "val"); !errors.Is(err, ErrDenied) {
 			t.Fatalf("Set with dismissed create prompt = %v, want ErrDenied", err)
 		}
 	})
@@ -613,26 +619,29 @@ func TestClientPromptsAndSenderVerification(t *testing.T) {
 
 func TestClientBusErrorMappings(t *testing.T) {
 	t.Run("unlock empty returns ErrLocked", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.failUnlockEmpty = true
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
-		if _, err := c.Get("svc", "acct"); !errors.Is(err, ErrLocked) {
+		if _, err := c.Get(ctx, "svc", "acct"); !errors.Is(err, ErrLocked) {
 			t.Fatalf("Get = %v, want ErrLocked", err)
 		}
 	})
 
 	t.Run("IsLocked BusError maps to ErrLocked", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.errorMethod["CreateItem"] = BusError{Name: "org.freedesktop.Secret.Error.IsLocked", Message: "collection locked"}
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
-		if err := c.Set("svc", "acct", "v"); !errors.Is(err, ErrLocked) {
+		if err := c.Set(ctx, "svc", "acct", "v"); !errors.Is(err, ErrLocked) {
 			t.Fatalf("Set = %v, want ErrLocked", err)
 		}
 	})
 
 	t.Run("NoSuchObject BusError maps to ErrNotFound", func(t *testing.T) {
+		ctx := testCtx(t, 2*time.Second)
 		srv := newFakeSecretServer()
 		srv.items["/org/freedesktop/secrets/collection/login/1"] = &fakeItem{
 			path:    "/org/freedesktop/secrets/collection/login/1",
@@ -641,39 +650,55 @@ func TestClientBusErrorMappings(t *testing.T) {
 			value:   []byte("v"),
 		}
 		srv.errorMethod["GetSecret"] = BusError{Name: "org.freedesktop.Secret.Error.NoSuchObject", Message: "gone"}
-		c, done := srv.start(t, 2*time.Second)
+		c, done := srv.start(t, ctx)
 		defer done()
-		if _, err := c.Get("svc", "acct"); !errors.Is(err, ErrNotFound) {
+		if _, err := c.Get(ctx, "svc", "acct"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("Get = %v, want ErrNotFound", err)
 		}
 	})
 }
 
-func TestClientTimeoutAndNoTimeout(t *testing.T) {
-	t.Run("timeout returns ErrTimeout without double teardown wait", func(t *testing.T) {
+func TestClientContextTimeoutCancelAndBackground(t *testing.T) {
+	t.Run("deadline returns ErrTimeout without double teardown wait", func(t *testing.T) {
 		srv := newFakeSecretServer()
 		srv.hangMethod = "CreateItem"
-		c, done := srv.start(t, 60*time.Millisecond)
+		c, done := srv.start(t, testCtx(t, 2*time.Second))
 		defer done()
 
+		opCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
 		start := time.Now()
-		if err := c.Set("svc", "acct", "v"); !errors.Is(err, ErrTimeout) {
-			t.Fatalf("Set hang err = %v, want ErrTimeout", err)
+		if err := c.Set(opCtx, "svc", "acct", "v"); !errors.Is(err, ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Set hang err = %v, want ErrTimeout+DeadlineExceeded", err)
 		}
 		if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
 			t.Fatalf("Set took %v after 60ms deadline (teardown may have blocked)", elapsed)
 		}
 	})
 
-	t.Run("zero deadline disables timeout", func(t *testing.T) {
+	t.Run("caller cancellation returns context.Canceled", func(t *testing.T) {
 		srv := newFakeSecretServer()
-		c, done := srv.start(t, 0)
+		srv.hangMethod = "SearchItems"
+		c, done := srv.start(t, testCtx(t, 2*time.Second))
 		defer done()
-		if err := c.Set("svc", "acct", "no-timeout-val"); err != nil {
-			t.Fatalf("Set with zero deadline: %v", err)
+
+		opCtx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(25*time.Millisecond, cancel)
+		if _, err := c.Get(opCtx, "svc", "acct"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Get canceled err = %v, want context.Canceled", err)
 		}
-		if got, err := c.Get("svc", "acct"); err != nil || got != "no-timeout-val" {
-			t.Fatalf("Get with zero deadline = (%q, %v)", got, err)
+	})
+
+	t.Run("background context without deadline succeeds", func(t *testing.T) {
+		ctx := context.Background()
+		srv := newFakeSecretServer()
+		c, done := srv.start(t, ctx)
+		defer done()
+		if err := c.Set(ctx, "svc", "acct", "no-timeout-val"); err != nil {
+			t.Fatalf("Set with Background: %v", err)
+		}
+		if got, err := c.Get(ctx, "svc", "acct"); err != nil || got != "no-timeout-val" {
+			t.Fatalf("Get with Background = (%q, %v)", got, err)
 		}
 	})
 }

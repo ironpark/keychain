@@ -11,17 +11,19 @@ go get github.com/ironpark/keychain
 ```
 
 ```go
-store, err := keychain.System()
-if err != nil {
+ctx := context.Background()
+
+store, err := keychain.System(ctx)
+if errors.Is(err, keychain.ErrUnavailable) {
 	// Headless server, container, or unsupported platform: fall back.
 	log.Fatal(err)
 }
 
-app := keychain.ForService(store, "com.example.app")
-if err := app.Set("api-token", "sk-..."); err != nil {
+app := keychain.Scope(store, "com.example.app")
+if err := app.Set(ctx, "api-token", "sk-..."); err != nil {
 	log.Fatal(err)
 }
-token, err := app.Get("api-token")
+token, err := app.Get(ctx, "api-token")
 ```
 
 ## Platforms
@@ -31,7 +33,7 @@ token, err := app.Get("api-token")
 | macOS | Keychain (`SecItem*` generic passwords) | `Security.framework` + `CoreFoundation` via `purego` |
 | Linux & BSDs | freedesktop.org Secret Service (`org.freedesktop.secrets`) | Built-in pure-Go D-Bus wire client over session Unix socket |
 | Windows | Credential Manager (generic credentials) | `advapi32.dll` (`CredReadW`/`CredWriteW`/`CredDeleteW`) via `golang.org/x/sys/windows` |
-| Elsewhere (incl. `js/wasm`) | — | Returns `ErrUnsupported` |
+| Elsewhere (incl. `js/wasm`) | — | Returns `ErrUnavailable` wrapping `ErrUnsupported` |
 
 ### Compatibility notes
 
@@ -52,17 +54,18 @@ token, err := app.Get("api-token")
 
 - **No cgo**: Builds cleanly with `CGO_ENABLED=0` on every target.
 - **Minimal dependencies**: Only `github.com/ebitengine/purego` (macOS) and
-  `golang.org/x/sys` (Windows).
+  `golang.org/x/sys` (Windows & BSD `SCM_CREDS`).
+- **Context-first**: Every operation accepts `context.Context`, with a
+  default 20-second per-operation timeout (`WithTimeout`). Pass
+  `WithTimeout(0)` to rely solely on the caller's context.
 - **Safe in tests**: `System()` refuses to touch the user's real keychain
   inside `go test` (`testing.Testing()`), returning `ErrUnavailable`. Use
   `keychain.NewMemory()` in unit tests, or pass `keychain.WithAllowInTests()`
   in opt-in integration tests (`KEYCHAIN_INTEGRATION=1 go test ./...`).
-- **Bounded calls**: Every OS operation (including `System()`'s probe) has a
-  default 20-second timeout (`WithTimeout`), returning `ErrTimeout` if an
-  interactive unlock dialog is left unanswered. Pass `WithTimeout(0)` to
-  disable timeouts.
-- **Sentinel errors**: `ErrNotFound`, `ErrTimeout`, `ErrUnavailable`,
-  `ErrUnsupported`, `ErrDenied`, `ErrLocked`, `ErrTooLarge`.
+- **Uniform key validation**: Both `Memory` and all OS backends reject empty,
+  NUL-containing, or non-UTF-8 `(service, account)` keys with `ErrInvalid`.
+- **Sentinel errors**: `ErrNotFound`, `ErrInvalid`, `ErrTimeout`,
+  `ErrUnavailable`, `ErrUnsupported`, `ErrDenied`, `ErrLocked`, `ErrTooLarge`.
 
 ## License
 

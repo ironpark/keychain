@@ -7,14 +7,14 @@
 //   - Windows: Credential Manager (advapi32.dll generic credentials, via
 //     golang.org/x/sys/windows)
 //
-// Every secret is keyed by a (service, account) pair, matching the native
-// data model of all three stores:
+// Every secret is keyed by a non-empty (service, account) pair, matching the
+// native data model of all three stores:
 //
 //   - On macOS, items are standard generic passwords (kSecClassGenericPassword)
-//     storing raw UTF-8/binary bytes in kSecValueData, compatible with Keychain
-//     Access and standard macOS Security.framework callers. (Note: zalando/go-keyring
-//     prefixes macOS values with "go-keyring-base64:"; those encoded payloads are
-//     not automatically transformed.)
+//     storing raw UTF-8/binary bytes in kSecValueData, compatible with
+//     Keychain Access and standard macOS Security.framework callers. (Note:
+//     zalando/go-keyring prefixes macOS values with "go-keyring-base64:";
+//     those encoded payloads are not automatically transformed.)
 //   - On Linux & BSDs, items use the attributes {"service": service, "username": account}
 //     in the user's default Secret Service collection, compatible with GNOME Keyring,
 //     KWallet, KeePassXC, secret-tool, and zalando/go-keyring. Note that the
@@ -31,9 +31,8 @@
 // Not every environment has an active desktop keychain — for example a
 // headless Linux server, a container, an SSH session without D-Bus, or a
 // browser (js/wasm). [System] probes the environment and returns an error
-// wrapping [ErrUnavailable] or [ErrUnsupported] when none can be reached,
-// allowing the caller to fall back cleanly (for instance to a 0600 file or
-// an explicit user prompt).
+// wrapping [ErrUnavailable] (and [ErrUnsupported] on unsupported targets),
+// so callers can fall back cleanly by checking errors.Is(err, keychain.ErrUnavailable).
 //
 // # Tests
 //
@@ -45,8 +44,8 @@
 // # Limits
 //
 // Keychains are meant for small secrets such as API keys, OAuth tokens, or
-// encryption keys. Windows Credential Manager caps generic credential blobs
-// at 2560 bytes ([MaxWindowsSecretBytes]) and UserName at 513 UTF-16 code
-// units; portable callers should keep values within those limits. Service
-// and account strings must be valid UTF-8 without NUL bytes.
+// encryption keys. Portable callers should keep secret values within
+// [MaxPortableSecretBytes] (2560 bytes, Windows Credential Manager's generic
+// credential limit) and account names within 513 UTF-16 code units. Service
+// and account strings must be non-empty valid UTF-8 without NUL bytes.
 package keychain

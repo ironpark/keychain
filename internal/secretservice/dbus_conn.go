@@ -2,6 +2,7 @@ package secretservice
 
 import (
 	"bufio"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -33,14 +34,11 @@ type signalWatcher struct {
 	ch    chan *Message
 }
 
-// Conn is a D-Bus client connection supporting method calls and signal
-// watches over any net.Conn (typically a Unix domain socket).
-//
-// A zero deadline disables per-operation timeouts.
+// Conn is a D-Bus client connection supporting context-aware method calls
+// and signal watches over any net.Conn (typically a Unix domain socket).
 type Conn struct {
-	c        net.Conn
-	r        *bufio.Reader
-	deadline time.Time
+	c net.Conn
+	r *bufio.Reader
 
 	wmu    sync.Mutex
 	serial atomic.Uint32
@@ -55,22 +53,23 @@ type Conn struct {
 
 // Dial authenticates on conn using SASL EXTERNAL (for uid), starts the
 // reader loop, and performs the mandatory org.freedesktop.DBus.Hello call.
-// If deadline is non-zero, all operations on the returned Conn share that
-// overall deadline; a zero deadline disables timeouts.
-func Dial(conn net.Conn, uid int, deadline time.Time) (*Conn, error) {
-	b := &Conn{
-		c:        conn,
-		r:        bufio.NewReader(conn),
-		deadline: deadline,
-		calls:    make(map[uint32]chan *Message),
-		done:     make(chan struct{}),
+func Dial(ctx context.Context, conn net.Conn, uid int) (*Conn, error) {
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, mapCtxErr(err)
 	}
-	if err := b.auth(uid); err != nil {
+	b := &Conn{
+		c:     conn,
+		r:     bufio.NewReader(conn),
+		calls: make(map[uint32]chan *Message),
+		done:  make(chan struct{}),
+	}
+	if err := b.auth(ctx, uid); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	go b.readLoop()
-	if _, err := b.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", ""); err != nil {
+	if _, err := b.Call(ctx, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", ""); err != nil {
 		b.close(err)
 		return nil, err
 	}
@@ -83,28 +82,30 @@ func (b *Conn) Close() error {
 	return nil
 }
 
-// expired reports whether the connection's overall deadline has passed.
-func (b *Conn) expired() bool {
-	return !b.deadline.IsZero() && !time.Now().Before(b.deadline)
-}
-
-func (b *Conn) remaining() (time.Duration, bool) {
-	if b.deadline.IsZero() {
-		return 0, false
+func mapCtxErr(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrTimeout, err)
 	}
-	return time.Until(b.deadline), true
+	return err
 }
 
-func (b *Conn) auth(uid int) error {
-	if !b.deadline.IsZero() {
-		if b.expired() {
-			return ErrTimeout
-		}
-		_ = b.c.SetDeadline(b.deadline)
+func (b *Conn) auth(ctx context.Context, uid int) error {
+	if err := ctx.Err(); err != nil {
+		return mapCtxErr(err)
+	}
+	if d, ok := ctx.Deadline(); ok {
+		_ = b.c.SetDeadline(d)
 		defer b.c.SetDeadline(time.Time{})
 	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = b.c.SetDeadline(time.Now())
+	})
+	defer stop()
 
 	if err := writeAuthNul(b.c); err != nil {
+		if ctx.Err() != nil {
+			return mapCtxErr(ctx.Err())
+		}
 		return err
 	}
 
@@ -120,15 +121,26 @@ func (b *Conn) auth(uid int) error {
 	var lastReply string
 	for _, cmd := range attempts {
 		if _, err := b.c.Write([]byte(cmd)); err != nil {
+			if ctx.Err() != nil {
+				return mapCtxErr(ctx.Err())
+			}
 			return err
 		}
 		ok, reply, err := b.readAuthResponse()
 		if err != nil {
+			if ctx.Err() != nil {
+				return mapCtxErr(ctx.Err())
+			}
 			return err
 		}
 		if ok {
-			_, err = b.c.Write([]byte("BEGIN\r\n"))
-			return err
+			if _, err := b.c.Write([]byte("BEGIN\r\n")); err != nil {
+				if ctx.Err() != nil {
+					return mapCtxErr(ctx.Err())
+				}
+				return err
+			}
+			return nil
 		}
 		lastReply = reply
 	}
@@ -158,11 +170,11 @@ func (b *Conn) readAuthResponse() (bool, string, error) {
 	return false, "too many DATA challenges", nil
 }
 
-func (b *Conn) send(m *Message, register func(serial uint32)) error {
+func (b *Conn) send(ctx context.Context, m *Message, register func(serial uint32)) error {
 	b.wmu.Lock()
 	defer b.wmu.Unlock()
-	if b.expired() {
-		return ErrTimeout
+	if err := ctx.Err(); err != nil {
+		return mapCtxErr(err)
 	}
 	serial := b.serial.Add(1)
 	data, err := m.Marshal(serial)
@@ -172,24 +184,27 @@ func (b *Conn) send(m *Message, register func(serial uint32)) error {
 	if register != nil {
 		register(serial)
 	}
-	if !b.deadline.IsZero() {
-		_ = b.c.SetWriteDeadline(b.deadline)
+	if d, ok := ctx.Deadline(); ok {
+		_ = b.c.SetWriteDeadline(d)
 		defer b.c.SetWriteDeadline(time.Time{})
 	}
 	_, err = b.c.Write(data)
 	if err != nil {
 		b.close(err)
+		if ctx.Err() != nil {
+			return mapCtxErr(ctx.Err())
+		}
 	}
 	return err
 }
 
-// Call invokes a D-Bus method and waits for its reply or overall deadline.
-func (b *Conn) Call(dest, objPath, iface, member, sig string, args ...any) (*Message, error) {
+// Call invokes a D-Bus method and waits for its reply or context cancellation.
+func (b *Conn) Call(ctx context.Context, dest, objPath, iface, member, sig string, args ...any) (*Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, mapCtxErr(err)
+	}
 	if err := b.closedErr(); err != nil {
 		return nil, err
-	}
-	if b.expired() {
-		return nil, fmt.Errorf("%w: %s.%s", ErrTimeout, iface, member)
 	}
 	reply := make(chan *Message, 1)
 	var serial uint32
@@ -202,7 +217,7 @@ func (b *Conn) Call(dest, objPath, iface, member, sig string, args ...any) (*Mes
 		Sig:       sig,
 		Body:      args,
 	}
-	err := b.send(m, func(s uint32) {
+	err := b.send(ctx, m, func(s uint32) {
 		serial = s
 		b.mu.Lock()
 		b.calls[s] = reply
@@ -213,19 +228,6 @@ func (b *Conn) Call(dest, objPath, iface, member, sig string, args ...any) (*Mes
 		delete(b.calls, serial)
 		b.mu.Unlock()
 		return nil, err
-	}
-
-	var timerCh <-chan time.Time
-	if rem, hasDeadline := b.remaining(); hasDeadline {
-		if rem <= 0 {
-			b.mu.Lock()
-			delete(b.calls, serial)
-			b.mu.Unlock()
-			return nil, fmt.Errorf("%w: %s.%s", ErrTimeout, iface, member)
-		}
-		timer := time.NewTimer(rem)
-		defer timer.Stop()
-		timerCh = timer.C
 	}
 
 	select {
@@ -239,12 +241,15 @@ func (b *Conn) Call(dest, objPath, iface, member, sig string, args ...any) (*Mes
 		}
 		return r, nil
 	case <-b.done:
+		if ctx.Err() != nil {
+			return nil, mapCtxErr(ctx.Err())
+		}
 		return nil, b.closedErr()
-	case <-timerCh:
+	case <-ctx.Done():
 		b.mu.Lock()
 		delete(b.calls, serial)
 		b.mu.Unlock()
-		return nil, fmt.Errorf("%w: %s.%s", ErrTimeout, iface, member)
+		return nil, mapCtxErr(ctx.Err())
 	}
 }
 

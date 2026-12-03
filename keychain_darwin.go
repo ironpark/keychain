@@ -3,6 +3,7 @@
 package keychain
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -237,7 +238,10 @@ func (s *security) statusError(op string, status int32) error {
 
 type macKeychain struct{ s *security }
 
-func openSystem(_ config) (Store, error) {
+func openSystem(ctx context.Context, _ config) (Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, mapContextErr(err)
+	}
 	s, err := loadSecurity()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
@@ -311,7 +315,10 @@ func (k macKeychain) query(service, account string, more ...uintptr) (uintptr, f
 	}, nil
 }
 
-func (k macKeychain) Get(service, account string) (string, error) {
+func (k macKeychain) Get(ctx context.Context, service, account string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", mapContextErr(err)
+	}
 	if err := validateKey(service, account); err != nil {
 		return "", err
 	}
@@ -344,7 +351,10 @@ func (k macKeychain) Get(service, account string) (string, error) {
 	return string(unsafe.Slice(ptr, n)), nil
 }
 
-func (k macKeychain) Set(service, account, value string) error {
+func (k macKeychain) Set(ctx context.Context, service, account, value string) error {
+	if err := ctx.Err(); err != nil {
+		return mapContextErr(err)
+	}
 	if err := validateKey(service, account); err != nil {
 		return err
 	}
@@ -417,7 +427,10 @@ func (k macKeychain) Set(service, account, value string) error {
 	return s.statusError("write", lastStatus)
 }
 
-func (k macKeychain) Delete(service, account string) error {
+func (k macKeychain) Delete(ctx context.Context, service, account string) error {
+	if err := ctx.Err(); err != nil {
+		return mapContextErr(err)
+	}
 	if err := validateKey(service, account); err != nil {
 		return err
 	}

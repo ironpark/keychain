@@ -2,6 +2,11 @@
 
 package keychain
 
-func openSystem(_ config) (Store, error) {
-	return nil, ErrUnsupported
+import (
+	"context"
+	"fmt"
+)
+
+func openSystem(_ context.Context, _ config) (Store, error) {
+	return nil, fmt.Errorf("%w: %w", ErrUnavailable, ErrUnsupported)
 }

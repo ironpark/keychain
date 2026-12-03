@@ -1,34 +1,26 @@
 package keychain
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"sync"
 )
 
-// Memory is an in-memory [Store] intended for tests and headless harnesses.
-// Its zero value is empty and ready to use.
-//
-// All methods on Memory (Get, Set, Delete, Name, Entries, Reset, CallCount,
-// SetFail, SetLabel) are safe for concurrent use. Direct reads or writes to
-// the exported fields Label, Fail, and Calls are only safe when no other
-// goroutine is concurrently calling methods on Memory.
+// Entry identifies a secret stored in a [Memory] store.
+type Entry struct {
+	Service string
+	Account string
+}
+
+// Memory is an in-memory [Store] safe for concurrent use, intended for
+// tests and headless harnesses. Its zero value is empty and ready to use.
 type Memory struct {
-	mu   sync.Mutex
-	data map[[2]string]string
-
-	// Label overrides Name() when non-empty. Defaults to "memory".
-	// Use SetLabel when mutating concurrently with Store methods.
-	Label string
-
-	// Fail, when non-nil, is returned by every Get, Set, and Delete call
-	// to simulate a locked, denied, or broken keychain.
-	// Use SetFail when mutating concurrently with Store methods.
-	Fail error
-
-	// Calls counts the total number of Get, Set, and Delete calls made.
-	// Use CallCount when reading concurrently with Store methods.
-	Calls int
+	mu    sync.Mutex
+	data  map[Entry]string
+	label string
+	fail  error
+	calls int
 }
 
 // NewMemory returns a ready-to-use in-memory [Store].
@@ -36,10 +28,10 @@ func NewMemory() *Memory {
 	return &Memory{}
 }
 
-// Name implements [Store].
+// Name implements [Store]. Defaults to "memory" unless overridden via [Memory.SetLabel].
 func (m *Memory) Name() string {
 	m.mu.Lock()
-	label := m.Label
+	label := m.label
 	m.mu.Unlock()
 	if label != "" {
 		return label
@@ -47,38 +39,45 @@ func (m *Memory) Name() string {
 	return "memory"
 }
 
-// SetLabel sets the store name returned by Name safely under the lock.
+// SetLabel overrides the human-readable store name returned by [Memory.Name].
 func (m *Memory) SetLabel(label string) {
 	m.mu.Lock()
-	m.Label = label
+	m.label = label
 	m.mu.Unlock()
 }
 
-// SetFail configures an injected error safely under the lock.
+// SetFail configures an error returned by every subsequent Get, Set, and
+// Delete call (simulating a locked, denied, or broken keychain). Pass nil
+// to clear the injected error.
 func (m *Memory) SetFail(err error) {
 	m.mu.Lock()
-	m.Fail = err
+	m.fail = err
 	m.mu.Unlock()
 }
 
-// CallCount returns the total number of Get, Set, and Delete calls safely
-// under the lock.
-func (m *Memory) CallCount() int {
+// Calls returns the total number of Get, Set, and Delete calls made.
+func (m *Memory) Calls() int {
 	m.mu.Lock()
-	n := m.Calls
+	n := m.calls
 	m.mu.Unlock()
 	return n
 }
 
 // Get implements [Store].
-func (m *Memory) Get(service, account string) (string, error) {
+func (m *Memory) Get(ctx context.Context, service, account string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", mapContextErr(err)
+	}
+	if err := validateKey(service, account); err != nil {
+		return "", err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.Calls++
-	if m.Fail != nil {
-		return "", m.Fail
+	m.calls++
+	if m.fail != nil {
+		return "", m.fail
 	}
-	v, ok := m.data[[2]string{service, account}]
+	v, ok := m.data[Entry{Service: service, Account: account}]
 	if !ok {
 		return "", ErrNotFound
 	}
@@ -86,29 +85,41 @@ func (m *Memory) Get(service, account string) (string, error) {
 }
 
 // Set implements [Store].
-func (m *Memory) Set(service, account, value string) error {
+func (m *Memory) Set(ctx context.Context, service, account, value string) error {
+	if err := ctx.Err(); err != nil {
+		return mapContextErr(err)
+	}
+	if err := validateKey(service, account); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.Calls++
-	if m.Fail != nil {
-		return m.Fail
+	m.calls++
+	if m.fail != nil {
+		return m.fail
 	}
 	if m.data == nil {
-		m.data = make(map[[2]string]string)
+		m.data = make(map[Entry]string)
 	}
-	m.data[[2]string{service, account}] = value
+	m.data[Entry{Service: service, Account: account}] = value
 	return nil
 }
 
 // Delete implements [Store].
-func (m *Memory) Delete(service, account string) error {
+func (m *Memory) Delete(ctx context.Context, service, account string) error {
+	if err := ctx.Err(); err != nil {
+		return mapContextErr(err)
+	}
+	if err := validateKey(service, account); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.Calls++
-	if m.Fail != nil {
-		return m.Fail
+	m.calls++
+	if m.fail != nil {
+		return m.fail
 	}
-	k := [2]string{service, account}
+	k := Entry{Service: service, Account: account}
 	if _, ok := m.data[k]; !ok {
 		return ErrNotFound
 	}
@@ -116,28 +127,28 @@ func (m *Memory) Delete(service, account string) error {
 	return nil
 }
 
-// Entries returns every stored (service, account) pair in sorted order.
-func (m *Memory) Entries() [][2]string {
+// Entries returns every stored entry in sorted order.
+func (m *Memory) Entries() []Entry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([][2]string, 0, len(m.data))
+	out := make([]Entry, 0, len(m.data))
 	for k := range m.data {
 		out = append(out, k)
 	}
-	slices.SortFunc(out, func(a, b [2]string) int {
-		if c := strings.Compare(a[0], b[0]); c != 0 {
+	slices.SortFunc(out, func(a, b Entry) int {
+		if c := strings.Compare(a.Service, b.Service); c != 0 {
 			return c
 		}
-		return strings.Compare(a[1], b[1])
+		return strings.Compare(a.Account, b.Account)
 	})
 	return out
 }
 
 // Reset clears all stored secrets and resets the call counter.
-// It preserves Label and Fail.
+// It preserves any configured label and fail error.
 func (m *Memory) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	clear(m.data)
-	m.Calls = 0
+	m.calls = 0
 }
